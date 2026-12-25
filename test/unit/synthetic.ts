@@ -17,6 +17,7 @@ export const ENVIRONMENT: Environment = {
   node: "v24.0.0",
   settleMs: 1000,
   redacted: true,
+  sandbox: "on",
   trackerLists: [{ id: "duckduckgo-tracker-blocklists", commit: "0123456789abcdef0123456789abcdef01234567", licence: "CC-BY-NC-SA-4.0" }],
   vantage: "test",
 };

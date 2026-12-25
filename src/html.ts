@@ -187,6 +187,14 @@ ${consent.tc ? `<p class="note">TC string ${esc(consent.tc.excerpt)}: version ${
 </details>`
     : ""
 }
+${
+  result.refused.length > 0
+    ? `<details><summary>${result.refused.reduce((sum, entry) => sum + entry.count, 0)} requests this tool refused</summary><div class="scroll"><table>
+<tr><th>host</th><th>refused because it was</th><th>times</th></tr>
+${result.refused.map((entry) => `<tr><td class="mono">${esc(entry.host)}</td><td>${esc(entry.reason)}</td><td>${esc(entry.count)}</td></tr>`).join("\n")}
+</table></div></details>`
+    : ""
+}
 <details><summary>${result.requests.length} requests</summary><div class="scroll"><table>
 <tr><th>id</th><th>at</th><th></th><th>URL${report.environment.redacted ? " (query values and identifiers replaced by their lengths)" : ""}</th><th>type</th><th>status</th><th>party</th><th>initiator</th><th>cookies (names)</th></tr>
 ${requestRows(result)}
@@ -306,6 +314,7 @@ ${PHASES.map((phase) => evidenceSection(report, phase)).join("\n")}
 <h2>How this run was made</h2>
 <table>
 <tr><th>Browser</th><td>${esc(env.browser)} ${esc(env.browserVersion)}, ${env.headless ? "headless" : "headed"}, driven by Playwright</td></tr>
+<tr><th>Browser sandbox</th><td>${env.sandbox === "on" ? "on" : env.sandbox === "off" ? "off: it could not be started on this machine" : "as the engine ships in Playwright; not changed or checked by this tool"}</td></tr>
 <tr><th>User-Agent</th><td class="mono">${esc(env.userAgent)}</td></tr>
 <tr><th>Locale, timezone</th><td>${esc(env.locale)}, ${esc(env.timezone)}</td></tr>
 <tr><th>Viewport</th><td>${env.viewport.width} × ${env.viewport.height}</td></tr>

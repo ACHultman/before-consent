@@ -52,12 +52,31 @@ const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
 /** A TC string longer than this is not one a CMP wrote. Refuse it before allocating for it. */
 const MAX_LENGTH = 16_384;
 const MAX_VENDOR_ID = 65_535;
+/**
+ * How many vendor ids all the ranges in one string may expand to. The length cap alone is not enough:
+ * a range entry is 33 bits and can name 65,535 ids, and every publisher restriction keeps its own list.
+ * A real string, with every vendor on the Global Vendor List under a dozen restrictions, stays far below this.
+ */
+const MAX_EXPANDED_IDS = 200_000;
+
+/** Counts the ids a string's ranges have expanded to, across all of its segments. */
+class Expansion {
+  private spent = 0;
+
+  spend(ids: number): void {
+    this.spent += ids;
+    if (this.spent > MAX_EXPANDED_IDS) throw new TcStringError("The string's vendor ranges expand to more ids than a consent string holds.");
+  }
+}
 
 class Bits {
   private readonly bits: Uint8Array;
   private pos = 0;
 
-  constructor(segment: string) {
+  constructor(
+    segment: string,
+    private readonly expansion: Expansion,
+  ) {
     this.bits = new Uint8Array(segment.length * 6);
     for (let i = 0; i < segment.length; i++) {
       const value = ALPHABET.indexOf(segment.charAt(i));
@@ -113,6 +132,8 @@ class Bits {
       const start = this.int(16);
       const end = isRange ? this.int(16) : start;
       if (start === 0 || end < start || end > MAX_VENDOR_ID) throw new TcStringError("A vendor range in the string is not a range.");
+      // Counted before the loop, so the work is refused and not merely survived.
+      this.expansion.spend(end - start + 1);
       for (let id = start; id <= end; id++) ids.add(id);
     }
     return [...ids].sort((a, b) => a - b);
@@ -186,11 +207,12 @@ export function decodeTcString(input: string): TcString {
   const [coreSegment = "", ...rest] = input.split(".");
   // Padding is not part of the format, but some CMPs add it.
   const strip = (segment: string): string => segment.replace(/=+$/, "");
-  const result: TcString = decodeCore(new Bits(strip(coreSegment)));
+  const expansion = new Expansion();
+  const result: TcString = decodeCore(new Bits(strip(coreSegment), expansion));
   for (const raw of rest) {
     const segment = strip(raw);
     if (segment.length === 0) continue;
-    const bits = new Bits(segment);
+    const bits = new Bits(segment, expansion);
     const type = bits.int(3);
     if (type === 1) result.disclosedVendors = bits.vendors();
     else if (type === 2) result.allowedVendors = bits.vendors();

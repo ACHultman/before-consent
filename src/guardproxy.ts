@@ -25,6 +25,12 @@ export interface GuardProxyOptions {
    * connecting directly, so fixture hostnames can be served from localhost.
    */
   upstream?: string | undefined;
+  /**
+   * Tests only: where to open the socket for an address that passed the check. The check itself, the
+   * choice of address and everything after the connection are the real ones. It is how the tests
+   * stand a listener on 127.0.0.1 in for a public address, which nothing else here would let them reach.
+   */
+  dial?: ((address: string, port: number) => { host: string; port: number }) | undefined;
 }
 
 const HOP_BY_HOP = new Set(["proxy-connection", "proxy-authorization", "connection", "keep-alive", "te", "trailer", "upgrade"]);
@@ -33,7 +39,10 @@ const CONNECT_TIMEOUT_MS = 15_000;
 /** IPv4 first: a machine with no IPv6 route is common, and a failed first attempt is a slow page. */
 const ordered = (addresses: string[]): string[] => [...addresses.filter((a) => net.isIPv4(a)), ...addresses.filter((a) => !net.isIPv4(a))];
 
-function connectTo(addresses: string[], port: number): Promise<net.Socket> {
+type Dial = (address: string, port: number) => { host: string; port: number };
+const direct: Dial = (address, port) => ({ host: address, port });
+
+function connectTo(addresses: string[], port: number, dial: Dial = direct): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     const queue = ordered(addresses);
     const attempt = (): void => {
@@ -42,7 +51,7 @@ function connectTo(addresses: string[], port: number): Promise<net.Socket> {
         reject(new Error("no address answered"));
         return;
       }
-      const socket = net.connect({ host: address, port, timeout: CONNECT_TIMEOUT_MS });
+      const socket = net.connect({ ...dial(address, port), timeout: CONNECT_TIMEOUT_MS });
       socket.once("connect", () => {
         socket.setTimeout(0);
         socket.removeAllListeners("error");
@@ -63,6 +72,7 @@ export class GuardProxy {
   private readonly server = http.createServer();
   private readonly sockets = new Set<net.Socket>();
   private readonly upstream: { host: string; port: number } | null;
+  private readonly dial: Dial;
   private port = 0;
   /** Where refusals are reported. The audit points this at whichever profile is open. */
   sink: (url: string, reason: string) => void = () => undefined;
@@ -74,6 +84,7 @@ export class GuardProxy {
     } else {
       this.upstream = null;
     }
+    this.dial = options.dial ?? direct;
     this.server.on("connection", (socket) => {
       this.track(socket);
     });
@@ -155,7 +166,7 @@ export class GuardProxy {
     const target = this.upstream
       ? // Through the test proxy, still in absolute form so it knows the host.
         { host: this.upstream.host, port: this.upstream.port, path: url.href }
-      : { host: ordered(verdict.addresses)[0] ?? "", port: url.port === "" ? 80 : Number(url.port), path: `${url.pathname}${url.search}` };
+      : { ...this.dial(ordered(verdict.addresses)[0] ?? "", url.port === "" ? 80 : Number(url.port)), path: `${url.pathname}${url.search}` };
     const out = http.request({ ...target, method: req.method, headers, setHost: false, agent: false, timeout: 60_000 });
     out.on("socket", (socket) => {
       this.track(socket);
@@ -205,7 +216,7 @@ export class GuardProxy {
         server.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n\r\n`);
         // The upstream's own answer is passed on as the answer to the browser.
       } else {
-        server = await connectTo(verdict.addresses, port);
+        server = await connectTo(verdict.addresses, port, this.dial);
         this.track(server);
         client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       }

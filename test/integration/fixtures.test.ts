@@ -396,7 +396,7 @@ describe.runIf(BROWSERS.includes("chromium"))("when the tool is stopped or stops
       "internal.test the hostname resolves to a private, loopback or link-local address",
       "redirected.internal.test the hostname resolves to a private, loopback or link-local address",
     ]);
-    expect(phase?.notes.join(" ")).toMatch(/requests from the page to private or local addresses were refused/);
+    expect(phase?.notes.join(" ")).toMatch(/requests from the page were refused by this tool and are not in the request list/);
     // Nothing reached the fixture server for those hosts: the refusal happened before any connection.
     const reached = new Set(fx.hits.slice(before).map((hit) => hit.host));
     for (const host of ["internal.test", "redirected.internal.test", "127.0.0.1", "169.254.169.254", "10.9.8.7", "10.7.7.7"]) expect(reached.has(host), host).toBe(false);

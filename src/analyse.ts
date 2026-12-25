@@ -23,6 +23,8 @@ import {
  */
 
 const uniq = <T>(values: T[]): T[] => [...new Set(values)];
+/** A page-chosen name inside a sentence of this tool's: quoted, with any quotation mark or backslash in it escaped. */
+const quoted = (name: string): string => JSON.stringify(name);
 const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
 
 export function totalsOf(phase: PhaseResult): PhaseTotals {
@@ -137,7 +139,7 @@ function otherFindings(phase: PhaseResult): Draft[] {
       phase: phase.phase,
       kind: "cookie",
       key: `${phase.phase}|cookie|${cookie.domain}|${cookie.name}`,
-      observed: `Cookie "${cookie.name}" on ${cookie.domain} (${who}) was in the jar ${WHEN[phase.phase]}, kept ${lifetime(cookie.lifetimeSeconds)}, value ${cookie.valueLength} characters. ${source}${cookie.owner ? ` Domain owner per the list: ${cookie.owner}.` : ""}`,
+      observed: `Cookie ${quoted(cookie.name)} on ${cookie.domain} (${who}) was in the jar ${WHEN[phase.phase]}, kept ${lifetime(cookie.lifetimeSeconds)}, value ${cookie.valueLength} characters. ${source}${cookie.owner ? ` Domain owner per the list: ${cookie.owner}.` : ""}`,
       evidence: [cookie.id, ...cookie.setByRequests],
     };
     if (cookie.tracker && phase.phase !== "accept") draft.interpretation = "The cookie's domain is marked as a tracker by the list.";
@@ -155,7 +157,7 @@ function otherFindings(phase: PhaseResult): Draft[] {
       phase: phase.phase,
       kind: "storage",
       key: `${phase.phase}|storage|${write.kind}|${write.origin}|${write.key}`,
-      observed: `${write.kind} key "${write.key}" was written on ${write.origin} ${WHEN[phase.phase]}${write.kind === "indexedDB" ? " (a database was opened)" : `, ${write.valueLength} characters`}.${write.script ? ` Script on the stack: ${write.script}.` : ""}`,
+      observed: `${write.kind} key ${quoted(write.key)} was written on ${write.origin} ${WHEN[phase.phase]}${write.kind === "indexedDB" ? " (a database was opened)" : `, ${write.valueLength} characters`}.${write.script ? ` Script on the stack: ${write.script}.` : ""}`,
       ...(write.tracker ? { interpretation: "The script that wrote it is served from a host the list marks as a tracker." } : {}),
       evidence: [write.id],
     });

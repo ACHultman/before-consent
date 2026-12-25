@@ -3,7 +3,7 @@ import type { BrowserContext, ElementHandle, Frame, Page } from "playwright";
 import { judge, readConsentState, signature } from "./consent-state.js";
 import { CONSENT_CONTEXT, lexiconFor, type Intent } from "./lexicon.js";
 import type { CmpId, ConsentOutcome } from "./types.js";
-import { within } from "./within.js";
+import { Deadline, MAX_FRAMES, within } from "./within.js";
 
 /**
  * Finding and operating a consent banner.
@@ -138,6 +138,10 @@ const ADAPTERS: Adapter[] = [
 ];
 
 const STEP_TIMEOUT = 4000;
+/** The longest one choice may take, from looking for the notice to the last click. The longest flow on the fixtures takes about ten seconds. */
+const CHOICE_BUDGET_MS = 60_000;
+const UNRESPONSIVE = "The page did not answer the browser within three seconds, so no notice was looked for. A page that keeps its main thread busy does that.";
+const OUT_OF_TIME = "Looking for and operating the notice took more than 60 seconds, so it was cut short. A page with many frames, or one that answers slowly, does that.";
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 interface Found {
@@ -203,30 +207,77 @@ function pick(args: { css: string; labels: string[] | null; needContext: boolean
     }
     return false;
   };
-  const harmless = (el: Element): boolean => {
-    // A link is only a button if it goes nowhere. That holds for a link the control sits inside, too.
-    const link = el.closest("a[href], area[href]");
-    if (link) {
-      const href = (link.getAttribute("href") ?? "").trim();
-      if (!(href === "" || href.startsWith("#") || href.toLowerCase().startsWith("javascript:"))) return false;
+  // The parent in the tree the browser dispatches a click through: a slot for slotted content, a host for a shadow root.
+  const composedParent = (node: Element): Element | null => {
+    if (node.assignedSlot) return node.assignedSlot;
+    return parentOf(node);
+  };
+  const sameDocument = (resolved: URL): boolean => resolved.origin === location.origin && resolved.pathname === location.pathname && resolved.search === location.search;
+  /** A link is only a button if clicking it loads nothing: a javascript: URL, or a fragment of this very document in this very tab. */
+  const linkGoesNowhere = (link: Element): boolean => {
+    const href = (link.getAttribute("href") ?? link.getAttribute("xlink:href") ?? "").trim();
+    if (href.toLowerCase().startsWith("javascript:")) return true;
+    // An empty href reloads the page. A fragment does not, unless a <base> points it somewhere else.
+    if (!href.startsWith("#")) return false;
+    const target = (link.getAttribute("target") ?? document.querySelector("base[target]")?.getAttribute("target") ?? "").trim().toLowerCase();
+    if (target !== "" && target !== "_self") return false;
+    try {
+      return sameDocument(new URL(href, document.baseURI));
+    } catch {
+      return false;
     }
-    // Clicking a submit control submits its form. The only form this tool will submit is one that
-    // goes nowhere (no action, not a POST) and has nothing in it but checkboxes, radios and buttons,
-    // which is how some notices build their panel of toggles.
-    const owner = (el as HTMLButtonElement).form ?? el.closest("form");
-    if (owner) {
-      const type = (el.getAttribute("type") ?? "").toLowerCase();
-      const submits =
-        (el.tagName === "BUTTON" && type !== "button" && type !== "reset") || (el.tagName === "INPUT" && (type === "submit" || type === "image"));
-      if (submits) {
-        if ((owner.getAttribute("action") ?? "").trim() !== "" || owner.method.toLowerCase() === "post") return false;
-        const passive = new Set(["checkbox", "radio", "hidden", "button", "submit", "reset", "image"]);
-        for (const field of Array.from(owner.elements)) {
-          if (field.tagName === "BUTTON" || field.tagName === "FIELDSET" || field.tagName === "OUTPUT" || field.tagName === "OBJECT") continue;
-          if (field.tagName === "INPUT" && passive.has((field.getAttribute("type") ?? "text").toLowerCase())) continue;
-          return false;
-        }
-      }
+  };
+  /**
+   * Clicking a submit control submits its form. The only form this tool will submit is one that
+   * goes nowhere (no action, not a POST, no other tab) and has nothing in it but checkboxes, radios
+   * and buttons, which is how some notices build their panel of toggles. The control's own
+   * formaction, formmethod and formtarget override the form's, so they are read first.
+   */
+  const submitIsHarmless = (control: Element): boolean => {
+    const type = (control.getAttribute("type") ?? "").toLowerCase();
+    const submits = (control.tagName === "BUTTON" && type !== "button" && type !== "reset") || (control.tagName === "INPUT" && (type === "submit" || type === "image"));
+    if (!submits) return true;
+    const owner = (control as HTMLButtonElement).form;
+    if (!owner) return true;
+    const action = (control.getAttribute("formaction") ?? owner.getAttribute("action") ?? "").trim();
+    const method = (control.getAttribute("formmethod") ?? owner.getAttribute("method") ?? "get").trim().toLowerCase();
+    const target = (control.getAttribute("formtarget") ?? owner.getAttribute("target") ?? document.querySelector("base[target]")?.getAttribute("target") ?? "").trim().toLowerCase();
+    if (action !== "" || method === "post" || (target !== "" && target !== "_self")) return false;
+    // With no action the form goes to the document's URL, which a <base> can move.
+    try {
+      if (!sameDocument(new URL(document.baseURI))) return false;
+    } catch {
+      return false;
+    }
+    const passive = new Set(["checkbox", "radio", "hidden", "button", "submit", "reset", "image"]);
+    for (const field of Array.from(owner.elements)) {
+      if (field.tagName === "BUTTON" || field.tagName === "FIELDSET" || field.tagName === "OUTPUT" || field.tagName === "OBJECT") continue;
+      if (field.tagName === "INPUT" && passive.has((field.getAttribute("type") ?? "text").toLowerCase())) continue;
+      return false;
+    }
+    return true;
+  };
+  /** One element on the click's path, or under the pointer: is activating it something this tool may do? */
+  const inert = (node: Element): boolean => {
+    if ((node.tagName === "A" || node.tagName === "a" || node.tagName === "AREA") && (node.hasAttribute("href") || node.hasAttribute("xlink:href"))) return linkGoesNowhere(node);
+    if (node.tagName === "BUTTON" || node.tagName === "INPUT") return submitIsHarmless(node);
+    if (node.tagName === "LABEL") {
+      // A click on a label is a click on its control, wherever in the page that is.
+      const control = (node as HTMLLabelElement).control;
+      return control ? submitIsHarmless(control) : true;
+    }
+    return true;
+  };
+  const harmless = (el: Element): boolean => {
+    // The click bubbles through every ancestor, across shadow boundaries. A link or a submit button anywhere on that path acts on it.
+    for (let node: Element | null = el, depth = 0; node && depth < 60; node = composedParent(node), depth++) {
+      if (!inert(node)) return false;
+    }
+    // The click lands at the centre of the control, which may be something inside it: a link wrapped in a div that looks like a button.
+    const inside = el.querySelectorAll("a, area, button, input, label");
+    if (inside.length > 40) return false;
+    for (const node of Array.from(inside)) {
+      if (!inert(node)) return false;
     }
     return true;
   };
@@ -256,7 +307,8 @@ function pick(args: { css: string; labels: string[] | null; needContext: boolean
   return best;
 }
 
-async function findIn(frame: Frame, target: Target, needContext: boolean): Promise<Found | null> {
+async function findIn(frame: Frame, target: Target, needContext: boolean, deadline: Deadline): Promise<Found | null> {
+  if (deadline.over) return null;
   try {
     // A frame that never gets a script context would hold this forever.
     const handle = await within(
@@ -266,7 +318,7 @@ async function findIn(frame: Frame, target: Target, needContext: boolean): Promi
         needContext,
         context: CONSENT_CONTEXT.source,
       }),
-      4000,
+      deadline.cap(4000),
       null,
     );
     if (!handle) return null;
@@ -282,23 +334,24 @@ async function findIn(frame: Frame, target: Target, needContext: boolean): Promi
   }
 }
 
-/** Search every frame, main document first. */
-async function find(page: Page, step: Step, needContext = false): Promise<{ found: Found; target: Target } | null> {
+/** Search the page's frames, main document first. Not past the frame cap, and not past the deadline. */
+async function find(page: Page, step: Step, needContext: boolean, deadline: Deadline): Promise<{ found: Found; target: Target } | null> {
   for (const entry of step) {
     const target = typeof entry === "string" ? { css: entry } : entry;
-    for (const frame of page.frames()) {
-      const found = await findIn(frame, target, needContext);
+    for (const frame of page.frames().slice(0, MAX_FRAMES)) {
+      if (deadline.over) return null;
+      const found = await findIn(frame, target, needContext, deadline);
       if (found) return { found, target };
     }
   }
   return null;
 }
 
-async function waitFor(page: Page, step: Step, needContext: boolean, timeout: number): Promise<{ found: Found; target: Target } | null> {
-  const deadline = Date.now() + timeout;
+async function waitFor(page: Page, step: Step, needContext: boolean, timeout: number, deadline: Deadline): Promise<{ found: Found; target: Target } | null> {
+  const until = Date.now() + timeout;
   for (;;) {
-    const hit = await find(page, step, needContext);
-    if (hit || Date.now() >= deadline) return hit;
+    const hit = await find(page, step, needContext, deadline);
+    if (hit || Date.now() >= until || deadline.over) return hit;
     await pause(250);
   }
 }
@@ -330,32 +383,50 @@ async function click(found: Found): Promise<boolean> {
   }
 }
 
-/** True once the element is gone or hidden. That is all "the banner closed" means here. */
-async function gone(found: Found, timeout: number): Promise<boolean> {
-  const deadline = Date.now() + timeout;
+/**
+ * What became of a control after it was clicked. "hidden" was seen: the element is gone from its
+ * document or cannot be seen in it. "detached" was not: the document itself went away, as when the
+ * click reloaded the page, and the element can no longer be asked.
+ */
+async function fate(found: Found, timeout: number, deadline: Deadline): Promise<"hidden" | "detached" | "visible"> {
+  const until = Date.now() + timeout;
   for (;;) {
-    // An element that cannot be asked is taken as still there: "gone" has to be seen, not assumed.
-    const visible = await within(
-      found.handle.evaluate((el) => {
-        if (!el.isConnected) return false;
-        const rect = el.getBoundingClientRect();
-        if (rect.width < 2 || rect.height < 2) return false;
-        // Walk up through shadow hosts: a hidden ancestor hides the control.
-        for (let node: Element | null = el; node; ) {
-          const style = getComputedStyle(node);
-          if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
-          const root: Node = node.getRootNode();
-          node = node.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
-        }
-        return true;
-      }).catch(() => false),
-      2000,
-      true,
+    // An element that does not answer in time is taken as still there: "gone" has to be seen, not assumed.
+    const state = await within(
+      found.handle
+        .evaluate((el) => {
+          if (!el.isConnected) return "hidden" as const;
+          const rect = el.getBoundingClientRect();
+          if (rect.width < 2 || rect.height < 2) return "hidden" as const;
+          // Walk up through shadow hosts: a hidden ancestor hides the control.
+          for (let node: Element | null = el; node; ) {
+            const style = getComputedStyle(node);
+            if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return "hidden" as const;
+            const root: Node = node.getRootNode();
+            node = node.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
+          }
+          return "visible" as const;
+        })
+        .catch(() => "detached" as const),
+      deadline.cap(2000),
+      "visible" as const,
     );
-    if (!visible) return true;
-    if (Date.now() >= deadline) return false;
+    if (state !== "visible") return state;
+    if (Date.now() >= until || deadline.over) return "visible";
     await pause(200);
   }
+}
+
+/**
+ * True once the notice has closed. When the click replaced the document, the control cannot say,
+ * so the new document is searched for the same control: a notice that comes straight back did not close.
+ */
+async function closed(page: Page, found: Found, step: Step, needContext: boolean, timeout: number, deadline: Deadline): Promise<boolean> {
+  const state = await fate(found, timeout, deadline);
+  if (state !== "detached") return state === "hidden";
+  await within(page.waitForLoadState("domcontentloaded").catch(() => undefined), deadline.cap(4000), undefined);
+  // The same wait a notice gets to appear on a first load would be longer. This is a second look, not a second audit.
+  return (await waitFor(page, step, needContext, 1500, deadline)) === null;
 }
 
 const describeTarget = (target: Target): string => (target.intent ? `${target.css} labelled as "${target.intent}"` : target.css);
@@ -367,12 +438,12 @@ interface Attempt {
   location: string | null;
 }
 
-async function runPlan(page: Page, plan: Plan, firstTimeout: number): Promise<Attempt> {
+async function runPlan(page: Page, plan: Plan, firstTimeout: number, deadline: Deadline): Promise<Attempt> {
   const steps: string[] = [];
   let location: string | null = null;
-  let last: Found | null = null;
+  let last: { found: Found; step: Step } | null = null;
   for (const [index, step] of plan.steps.entries()) {
-    const hit = await waitFor(page, step, false, index === 0 ? firstTimeout : STEP_TIMEOUT);
+    const hit = await waitFor(page, step, false, index === 0 ? firstTimeout : STEP_TIMEOUT, deadline);
     if (!hit) {
       if (index === 0) return { ran: false, dismissed: false, steps: [], location: null };
       steps.push(`step ${index + 1} of "${plan.name}" found nothing to click`);
@@ -384,49 +455,49 @@ async function runPlan(page: Page, plan: Plan, firstTimeout: number): Promise<At
       return { ran: true, dismissed: false, steps, location };
     }
     steps.push(`clicked ${describeTarget(hit.target)} (${location})`);
-    last = hit.found;
+    last = { found: hit.found, step };
     await pause(400);
   }
-  return { ran: true, dismissed: last ? await gone(last, 3000) : false, steps, location };
+  return { ran: true, dismissed: last ? await closed(page, last.found, last.step, false, 3000, deadline) : false, steps, location };
 }
 
 /** The fallback: find a control by its label, inside something that looks like a consent notice. */
-async function runHeuristic(page: Page, choice: Choice, firstTimeout: number): Promise<Attempt & { sawBanner: boolean }> {
+async function runHeuristic(page: Page, choice: Choice, firstTimeout: number, deadline: Deadline): Promise<Attempt & { sawBanner: boolean }> {
   const any = "button, [role='button'], a, input[type='button'], input[type='submit'], span[onclick], div[onclick]";
   const byIntent = (intent: Intent): Step => [{ css: any, intent }];
   const steps: string[] = [];
 
-  const direct = await waitFor(page, byIntent(choice), true, firstTimeout);
+  const direct = await waitFor(page, byIntent(choice), true, firstTimeout, deadline);
   if (direct) {
     const location = await describeLocation(direct.found, page);
     if (!(await click(direct.found))) return { ran: true, dismissed: false, steps: [`could not click a control labelled as "${choice}"`], location, sawBanner: true };
     steps.push(`clicked a control labelled as "${choice}" (${location})`);
     await pause(400);
-    return { ran: true, dismissed: await gone(direct.found, 3000), steps, location, sawBanner: true };
+    return { ran: true, dismissed: await closed(page, direct.found, byIntent(choice), true, 3000, deadline), steps, location, sawBanner: true };
   }
 
   // Is there a banner at all? An accept or manage control in a consent context says yes.
-  const other = (await find(page, byIntent("accept"), true)) ?? (await find(page, byIntent("manage"), true));
+  const other = (await find(page, byIntent("accept"), true, deadline)) ?? (await find(page, byIntent("manage"), true, deadline));
   if (!other) return { ran: false, dismissed: false, steps: [], location: null, sawBanner: false };
   if (choice === "accept") return { ran: false, dismissed: false, steps: [], location: null, sawBanner: true };
 
   // Two steps: open the options, then reject there.
-  const manage = await find(page, byIntent("manage"), true);
+  const manage = await find(page, byIntent("manage"), true, deadline);
   if (!manage) return { ran: false, dismissed: false, steps: [], location: null, sawBanner: true };
   let location = await describeLocation(manage.found, page);
   if (!(await click(manage.found))) return { ran: true, dismissed: false, steps: ['could not click a control labelled as "manage"'], location, sawBanner: true };
   steps.push(`clicked a control labelled as "manage" (${location})`);
 
-  const second = await waitFor(page, byIntent("reject"), false, STEP_TIMEOUT);
+  const second = await waitFor(page, byIntent("reject"), false, STEP_TIMEOUT, deadline);
   if (second) {
     location = await describeLocation(second.found, page);
     if (!(await click(second.found))) return { ran: true, dismissed: false, steps: [...steps, 'could not click a control labelled as "reject"'], location, sawBanner: true };
     steps.push(`clicked a control labelled as "reject" (${location})`);
     await pause(400);
-    if (await gone(second.found, 1500)) return { ran: true, dismissed: true, steps, location, sawBanner: true };
+    if (await closed(page, second.found, byIntent("reject"), false, 1500, deadline)) return { ran: true, dismissed: true, steps, location, sawBanner: true };
   }
   // Either there was no reject-all, or it only cleared the toggles. Save what is shown.
-  const save = await waitFor(page, byIntent("save"), false, second ? 1000 : STEP_TIMEOUT);
+  const save = await waitFor(page, byIntent("save"), false, second ? 1000 : STEP_TIMEOUT, deadline);
   if (!save) {
     if (!second) steps.push("the options panel had no control labelled as reject or save");
     return { ran: true, dismissed: false, steps, location, sawBanner: true };
@@ -439,11 +510,11 @@ async function runHeuristic(page: Page, choice: Choice, firstTimeout: number): P
       : `clicked a control labelled as "save" without changing any toggle (${location}); whatever was switched on by default stayed on`,
   );
   await pause(400);
-  return { ran: true, dismissed: await gone(save.found, 3000), steps, location, sawBanner: true };
+  return { ran: true, dismissed: await closed(page, save.found, byIntent("save"), false, 3000, deadline), steps, location, sawBanner: true };
 }
 
 /** Which platforms have left marks on the page. */
-export async function detectCmps(page: Page): Promise<CmpId[]> {
+export async function detectCmps(page: Page, deadline: Deadline = new Deadline(30_000)): Promise<CmpId[]> {
   const detected: CmpId[] = [];
   const globals = await within(page
     .mainFrame()
@@ -461,8 +532,9 @@ export async function detectCmps(page: Page): Promise<CmpId[]> {
   for (const adapter of ADAPTERS) {
     let present = adapter.globals.some((name) => globals.includes(name));
     if (!present) {
-      for (const frame of page.frames()) {
-        const count = await within(frame.locator(adapter.markers).count(), 2000, 0);
+      for (const frame of page.frames().slice(0, MAX_FRAMES)) {
+        if (deadline.over) break;
+        const count = await within(frame.locator(adapter.markers).count(), deadline.cap(2000), 0);
         if (count > 0) {
           present = true;
           break;
@@ -486,7 +558,13 @@ export interface ChoiceOptions {
  * what the page recorded. Never throws for anything the page does.
  */
 export async function makeChoice(page: Page, context: BrowserContext, choice: Choice, options: ChoiceOptions): Promise<ConsentOutcome> {
-  const detected = await detectCmps(page);
+  // A page that keeps its main thread busy answers nothing. Asking it everything below, one timeout
+  // at a time, would take minutes and learn nothing, so ask it one thing first.
+  if (!(await within(page.mainFrame().evaluate(() => true), 3000, false))) {
+    return { status: "skipped", cmp: null, detected: [], steps: [], location: null, evidence: [UNRESPONSIVE], tc: null };
+  }
+  const deadline = new Deadline(CHOICE_BUDGET_MS);
+  const detected = await detectCmps(page, deadline);
   const outcome: ConsentOutcome = { status: "no-banner", cmp: null, detected, steps: [], location: null, evidence: [], tc: null };
 
   // What the page says about consent before anything is clicked. Some platforms' defaults read exactly like a rejection.
@@ -498,7 +576,7 @@ export async function makeChoice(page: Page, context: BrowserContext, choice: Ch
     if (!detected.includes(adapter.id)) continue;
     for (const plan of adapter[choice]) {
       // Only the first plan waits for the banner to appear. After that it is there or it is not.
-      const result = await runPlan(page, plan, waited ? 0 : options.bannerTimeoutMs);
+      const result = await runPlan(page, plan, waited ? 0 : options.bannerTimeoutMs, deadline);
       waited = true;
       if (!result.ran) continue;
       outcome.cmp = adapter.id;
@@ -512,7 +590,7 @@ export async function makeChoice(page: Page, context: BrowserContext, choice: Ch
   let sawBanner = attempt !== null;
   if (!attempt?.dismissed) {
     // No adapter got anywhere. A banner an adapter half-operated is still on screen, so the fallback may finish it.
-    const fallback = await runHeuristic(page, choice, waited ? 0 : options.bannerTimeoutMs);
+    const fallback = await runHeuristic(page, choice, waited ? 0 : options.bannerTimeoutMs, deadline);
     sawBanner ||= fallback.sawBanner;
     if (fallback.ran) {
       outcome.cmp ??= detected.includes("tcf-generic") ? "tcf-generic" : "heuristic";
@@ -522,7 +600,11 @@ export async function makeChoice(page: Page, context: BrowserContext, choice: Ch
   }
 
   if (!attempt) {
-    if (sawBanner || detected.some((id) => id !== "tcf-generic")) {
+    if (deadline.over) {
+      // Not "no notice": the search did not finish, so it cannot say there is none.
+      outcome.status = "skipped";
+      outcome.evidence.push(OUT_OF_TIME);
+    } else if (sawBanner || detected.some((id) => id !== "tcf-generic")) {
       outcome.status = "not-found";
       outcome.evidence.push(
         `A consent notice appears to be present, but no control for "${choice}" was found. It may be in a closed shadow root, drawn on a canvas, or labelled in words this tool does not know.`,
@@ -534,6 +616,7 @@ export async function makeChoice(page: Page, context: BrowserContext, choice: Ch
     return outcome;
   }
   outcome.location = attempt.location;
+  if (deadline.over) outcome.evidence.push(OUT_OF_TIME);
 
   // Give the platform a moment to write its cookie and fire its callbacks, then read.
   await pause(600);

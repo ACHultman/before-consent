@@ -114,7 +114,7 @@ ${rows.join("\n")}
 <h2>Why there is no box to type a URL into</h2>
 <p>A page that loads any URL you give it, from my server, is an open proxy with a privacy logo on it. It would let anyone make my server visit a site of their choosing, which is a way to probe networks, launder scraping, and get my address blocked for everyone else. Running a scanning service also means deciding who may scan what, handling complaints from site owners, and keeping reports about other people's sites. That is a different responsibility from publishing a tool.</p>
 <p>So the tool runs on your machine, from your network, against the URL you chose:</p>
-<pre>npx -y github:ACHultman/before-consent#v0.1.0 https://example.com</pre>
+<pre>npx -y github:ACHultman/before-consent#v0.1.1 https://example.com</pre>
 <p>That is also the honest version of the measurement. What a site does depends on where the visitor is. A report from my server would say what the site does to my server.</p>
 
 <h2>Prior art</h2>

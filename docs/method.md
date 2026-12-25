@@ -72,7 +72,9 @@ If no adapter's markers are present, or its plans find nothing, the fallback run
 
 If there is no reject control, it tries "manage options", then "reject all" in the panel that opens, then "save". If the panel has no "reject all", it clicks "save" without changing any toggle, and the report says exactly that, because whatever was on by default stayed on.
 
-What it will not click: a link with a real `href`, or a submit control in a form that has text fields.
+What it will not click: a link that leaves the document, or a submit control whose form posts, has an action, or has a field other than checkboxes and radios. The check covers the control, everything it sits inside (through shadow roots and slots) and everything inside it, including a `<label>` that points at a control elsewhere, `formaction` and `formmethod` on the button, and a `<base>` that changes where `#` goes. A link with an empty `href` reloads the page and is declined too.
+
+After a click the tool checks that the notice closed. If the click replaced the document, it waits for the new one and looks for the same control again: a notice that comes back after a reload did not close.
 
 What it cannot reach: a closed shadow root, a notice drawn on a canvas, a label that is not in the lexicon, an image button with no text. These come out as "no notice found" or "no control found". One of the fixtures is a closed shadow root for this reason.
 
@@ -137,12 +139,16 @@ The report also records the browser and its version, the User-Agent, locale, tim
 | Only `http:` and `https:` | `assertAuditable` in `src/netguard.ts` |
 | No private, loopback, link-local, CGNAT, multicast or documentation ranges, IPv4 or IPv6, including IPv4 embedded in IPv6 | `isPrivateAddress`, `checkUrl` |
 | The same check on every connection the browser makes: subresources, redirects, workers, WebSockets | `src/guardproxy.ts`, a proxy that resolves, checks and pins each address. The route handlers in `src/recorder.ts` refuse what they can see earlier. |
+| In WebKit, which sends WebSockets and WebRTC around a proxy: no WebRTC, no workers, no WebSocket that connects | `WEBKIT_REMOVED` and the sealed branch of `attach` in `src/recorder.ts` |
+| Chromium runs with its sandbox, or the report says it did not | the launch in `audit`, `environment.sandbox` |
+| A page cannot hold the tool: three seconds to answer, forty frames, sixty seconds for a choice, a ceiling on the audit | `Deadline` and `MAX_FRAMES` in `src/within.ts`, `makeChoice`, the watchdog in `audit` |
 | A hostname with any private address among its records is refused | `checkUrl` |
 | If a response still arrives from a private address, the network is cut, the run stops and the phase's data is dropped | `onResponse` in `src/recorder.ts`, `tainted` in `src/audit.ts` |
 | Three page loads per run, five runs at most | `runOnce`, `MAX_RUNS` |
 | Two seconds at least between loads on a public site, counted per registrable domain, whatever flags are passed | `pace`, `MIN_PUBLIC_DELAY_MS` |
 | Blocked means stop, in any phase: no retry, no second profile, no further runs | `detectBlock`, `runOnce`, the loop in `audit` |
-| Click nothing but a consent control: no links that go somewhere, no forms that post or have fields | `harmless` inside `pick` in `src/consent.ts` |
+| Click nothing but a consent control: no links that go somewhere, no forms that post or have fields, looking at ancestors and descendants as well as the control | `harmless` inside `pick` in `src/consent.ts` |
+| A consent cookie counts only if the page itself would be sent it | `readConsentState` in `src/consent-state.ts` |
 | No permissions granted, dialogs dismissed, downloads refused | `open` in `src/audit.ts` |
 | The MCP server never allows private addresses or raw values | the `audit_page` handler in `src/server.ts` |
 

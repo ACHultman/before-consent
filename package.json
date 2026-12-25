@@ -1,6 +1,6 @@
 {
   "name": "before-consent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Records what a web page sends, stores and loads before you touch its consent banner, and what changes after you reject. CLI, CI budget check and MCP server.",
   "license": "MIT",
   "author": "Adam Hultman",

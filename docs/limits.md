@@ -16,6 +16,10 @@ What this tool cannot see, cannot do, or can get wrong. If a report matters to y
 
 **A fixed wait.** Six seconds after each load and each click. A tag that fires at ten seconds is missed. `--settle` changes it.
 
+**Time limits.** A page that does not answer the browser for three seconds is not searched for a notice: the phase is reported as skipped, with the reason. Looking for a notice and clicking it has sixty seconds, and no more than forty frames are searched, so a notice in the forty-first frame is missed. The whole audit has a ceiling worked out from its settings, and passing it is an error, not a partial report.
+
+**Clicks it declines.** The tool will not click a control that is, contains, or sits inside a link that leaves the page or a submit button that could send a form. Some real notices are built that way, most often a reject "button" that is a link with an empty `href` or a real URL and a script that cancels it. Those come out as "no control found". On a page with a `<base>` element even a bare `#` link is declined, because the browser resolves it against the base.
+
 ## It sees the browser's side only
 
 **Server-side tracking is invisible.** If the site's own server forwards your visit to an ad platform, the browser makes one first-party request and nothing here looks different. This is a growing share of tracking and this tool cannot see any of it.
@@ -68,9 +72,9 @@ A script that fingerprints with an API the tool does not wrap is not seen.
 
 ## The address checks
 
-The browser reaches the network through a proxy inside the tool that refuses private addresses and connects to the address it checked. That covers redirects, workers, WebSockets and DNS rebinding. What it does not cover:
+The browser reaches the network through a proxy inside the tool that refuses private addresses and connects to the address it checked. In Chromium and Firefox that covers redirects, workers, WebSockets, WebRTC and DNS rebinding. What it does not cover:
 
-- WebRTC in WebKit. Chromium and Firefox are told to keep WebRTC behind the proxy. I have no such switch for Playwright's WebKit, so a page there can send UDP packets to an address it picks.
+- WebKit's WebSockets and WebRTC, which do not use a proxy. In a WebKit run with the address check on, the tool removes WebRTC and workers from the page and refuses every WebSocket, so nothing goes around. That changes the page: a chat widget, a live ticker, or anything built on a worker will not work, and a script that fingerprints with WebRTC is not seen doing it. A WebKit report says this in its limits. It is also a weaker kind of protection than the proxy, because it removes the ways out I know of instead of closing the network.
 - Networks that need a proxy to reach the internet. The tool's proxy connects directly and does not chain to yours.
 - `--allow-private`, which turns all of it off. That is what the flag is for.
 
@@ -79,7 +83,10 @@ The browser reaches the network through a proxy inside the tool that refuses pri
 ## What I have not verified
 
 - The six platform adapters work on my imitations of each platform. None has been exercised on a real site that loaded: [field-notes.md](field-notes.md). Platforms change their markup. The Usercentrics check in particular depends on how the real platform records an explicit decision, which I have read about and not observed.
-- The response-address check behind the proxy has no test that triggers it for real.
+- The response-address check behind the proxy is tested in Chromium only, with a hole made by launch flags. Firefox and WebKit report response addresses differently and I have not found a way to open the same hole there.
+- HTTPS through the proxy is tested with a certificate authority made for the test run: the proxy on its own in every CI job, and in a browser in Chromium only.
+- That the WebKit removals leave a page no way to open a socket. The test tries WebSockets, workers, WebRTC over UDP and TCP, redirects, beacons and media, from the page and from three kinds of frame. A way I did not think of is not tested.
+- Chromium's sandbox is on in my runs on macOS and in CI on macOS and Windows. On GitHub's Ubuntu runners it cannot start, and the tool reports that it fell back. I have not tested a Linux machine where it can.
 - The lexicon was written by one English speaker with a search engine. The labels are ones I could find in use. Some will be wrong or missing.
 - Firefox and WebKit pass a cross-section of the fixtures. The field runs were Chromium only.
 - Windows and macOS are covered by CI, not by my own use on real sites.
