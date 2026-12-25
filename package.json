@@ -54,9 +54,9 @@
     "@eslint/js": "^10.0.1",
     "@iabtechlabtcf/core": "^1.5.23",
     "@modelcontextprotocol/client": "^2.6.0",
-    "@types/node": "^22.19.0",
+    "@types/node": "^26.6.12",
     "eslint": "^10.17.0",
-    "typescript": "~6.0.3",
+    "typescript": "~7.1.2",
     "typescript-eslint": "^8.77.0",
     "vitest": "^5.1.2"
   }
