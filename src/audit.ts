@@ -49,6 +49,8 @@ export interface AuditOptions {
   /** Least time between two page loads on the same host, in milliseconds. */
   hostDelayMs?: number;
   navigationTimeoutMs?: number;
+  /** The whole audit is stopped after this long. Default: worked out from the waits above. The tests shorten it. */
+  maxDurationMs?: number;
   /** Extra Playwright launch options. The tests use this to point the browser at the fixture server. */
   launch?: LaunchOptions;
   /** Replaces DNS. The tests use this. */
@@ -93,13 +95,21 @@ const CHALLENGE_MARKERS: [string, string][] = [
 ];
 const CHALLENGE_TITLE = /^\s*(just a moment|attention required|access denied|pardon our interruption|are you a robot|robot check|please verify you are a human|verifying you are human|403 forbidden|blocked)\b/i;
 
-async function detectBlock(page: Page, response: Response | null): Promise<Blocked | null> {
+const UNRESPONSIVE = "The page stopped answering the browser, so it could not be looked at for a bot check, and its storage could not be listed. What is reported is what it did until then.";
+
+async function detectBlock(page: Page, response: Response | null, notes: string[]): Promise<Blocked | null> {
   const status = response?.status() ?? null;
   if (status !== null && REFUSAL_STATUS.has(status)) {
     return { reason: `The server answered the page request with HTTP ${status}. That is what a bot check, a rate limit or a regional block looks like from outside.`, status };
   }
   if (status !== null && status >= 400) {
     return { reason: `The server answered the page request with HTTP ${status}, so there was no page to audit.`, status };
+  }
+  // Every check below asks the page something. A page with a busy main thread answers none of them,
+  // and waiting out each one in turn is how a page keeps this tool for minutes.
+  if (!(await within(page.evaluate(() => true), 3000, false))) {
+    notes.push(UNRESPONSIVE);
+    return null;
   }
   for (const [selector, name] of CHALLENGE_MARKERS) {
     const count = await within(page.locator(selector).count(), 3000, 0);
@@ -158,7 +168,7 @@ function fill(result: PhaseResult, capture: PhaseCapture): void {
   result.refused = capture.refused;
   if (capture.refused.length > 0) {
     const total = capture.refused.reduce((sum, entry) => sum + entry.count, 0);
-    result.notes.push(`${total} requests from the page to private or local addresses were refused by this tool and are not in the request list.`);
+    result.notes.push(`${total} requests from the page were refused by this tool and are not in the request list: ${[...new Set(capture.refused.map((entry) => entry.reason))].join("; ")}.`);
   }
 }
 
@@ -206,7 +216,7 @@ async function open(browser: Browser, settings: Settings, classifier: Classifier
     acceptDownloads: false,
   });
   context.setDefaultTimeout(10_000);
-  const recorder = new Recorder(context, prefix, classifier, guard, settings.raw, settings.browser === "chromium", guard.proxy?.address ?? null);
+  const recorder = new Recorder(context, prefix, classifier, guard, settings.raw, settings.browser, guard.proxy?.address ?? null);
   if (guard.proxy) {
     guard.proxy.sink = (refusedUrl, reason) => {
       recorder.refuse(refusedUrl, reason);
@@ -248,7 +258,7 @@ async function load(session: Session, url: URL, settings: Settings, result: Phas
   await pause(settings.settleMs);
   result.mainStatus = response?.status() ?? null;
   result.finalUrl = redactUrl(session.page.url(), settings.raw).url;
-  result.blocked = await detectBlock(session.page, response);
+  result.blocked = await detectBlock(session.page, response, result.notes);
   if (session.recorder.rebound) result.blocked = { reason: REBOUND, status: null };
   return result.blocked === null;
 }
@@ -322,7 +332,7 @@ async function runOnce(browser: Browser, url: URL, settings: Settings, classifie
     }
   } finally {
     await a.recorder.detach();
-    await a.context.close().catch(() => undefined);
+    await within(a.context.close().catch(() => undefined), 5000, undefined);
   }
 
   // ---- profile B: accept ----------------------------------------------------
@@ -360,10 +370,15 @@ async function runOnce(browser: Browser, url: URL, settings: Settings, classifie
     }
   } finally {
     await b.recorder.detach();
-    await b.context.close().catch(() => undefined);
+    await within(b.context.close().catch(() => undefined), 5000, undefined);
   }
   return run;
 }
+
+const WEBKIT_LIMIT =
+  "This run used WebKit, which sends WebSockets and WebRTC around this tool's address check. So the page was given no WebSocket that connects, no WebRTC and no workers. A page that uses them behaved differently here than in a visitor's browser, and a script that fingerprints with WebRTC was not seen doing it.";
+const NO_SANDBOX_LIMIT =
+  "Chromium's sandbox could not be started on this machine, so the browser ran without it. A page that can exploit the browser is then one step from the account that ran this tool.";
 
 export const LIMITS: string[] = [
   "One vantage point. The run connected from this machine's network, with no proxy. A site can serve a different banner, or none, to a visitor from another country.",
@@ -415,7 +430,10 @@ export async function audit(options: AuditOptions): Promise<Report> {
     launch = {
       ...launch,
       // "<-loopback>" makes Chromium send even loopback requests to the proxy, where they are refused.
-      proxy: { server: guard.proxy.url, bypass: "<-loopback>" },
+      // It is given to Chromium only. WebKit, handed a bypass list with anything in it, follows a redirect
+      // to a loopback address without the proxy: a script on 127.0.0.1 was fetched and run that way in 0.1.0.
+      // With no list, WebKit sends loopback to the proxy like everything else. Firefox uses the preference below.
+      proxy: { server: guard.proxy.url, ...(browserName === "chromium" ? { bypass: "<-loopback>" } : {}) },
       // WebRTC can send UDP that no HTTP proxy sees. Keep it to what goes through the proxy, which is nothing.
       ...(browserName === "chromium" ? { args: [...(launch.args ?? []), "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"] } : {}),
       ...(browserName === "firefox"
@@ -430,17 +448,44 @@ export async function audit(options: AuditOptions): Promise<Report> {
         : {}),
     };
   }
+  // Playwright starts Chromium with --no-sandbox unless told otherwise. This tool exists to load pages
+  // nobody vouches for, so it asks for the sandbox, and says so in the report when the machine cannot give one.
+  let sandbox: Environment["sandbox"] = browserName === "chromium" ? "on" : "engine default";
+  const start = (withSandbox: boolean): Promise<Browser> =>
+    ENGINES[browserName].launch({ headless: options.headless ?? true, ...launch, ...(browserName === "chromium" ? { chromiumSandbox: withSandbox } : {}) });
+  const missing = (error: unknown): boolean => /Executable doesn't exist|playwright install/i.test(error instanceof Error ? error.message : String(error));
   let browser: Browser;
   try {
-    browser = await ENGINES[browserName].launch({ headless: options.headless ?? true, ...launch });
+    try {
+      browser = await start(options.launch?.chromiumSandbox ?? true);
+      if (options.launch?.chromiumSandbox === false) sandbox = "off";
+    } catch (error) {
+      if (browserName !== "chromium" || missing(error) || options.launch?.chromiumSandbox !== undefined) throw error;
+      // A container, a root user, or a kernel that restricts user namespaces. Run without, and say so.
+      browser = await start(false);
+      sandbox = "off";
+      progress("Chromium's sandbox could not be started on this machine. The browser is running without it, and the report says so.");
+    }
   } catch (error) {
     await guard.proxy?.close();
-    const message = error instanceof Error ? error.message : String(error);
-    if (/Executable doesn't exist|playwright install/i.test(message)) {
+    if (missing(error)) {
       throw new AuditError(`The ${browserName} browser is not installed. Run: npx playwright install ${browserName}`);
     }
     throw new AuditError(`The ${browserName} browser could not be started.`);
   }
+
+  // A page can stall a browser in more ways than there are timeouts for. Each wait below has its own limit;
+  // this is the limit on all of them together, so that one audit cannot hold the process, or the MCP server's queue, for good.
+  const navigationTimeoutMs = options.navigationTimeoutMs ?? DEFAULTS.navigationTimeoutMs;
+  const ceiling = Math.max(1000, Math.floor(options.maxDurationMs ?? runs * 3 * (hostDelayMs + 2 * navigationTimeoutMs + 3 * settleMs + 150_000)));
+  const clock = { expired: false };
+  const watchdog = setTimeout(() => {
+    clock.expired = true;
+    // Closing the browser makes everything still waiting on it fail at once.
+    void browser.close().catch(() => undefined);
+  }, ceiling);
+  const stopped = (): AuditError =>
+    new AuditError(`The audit was stopped after ${ceiling < 120_000 ? `${Math.round(ceiling / 1000)} seconds` : `${Math.round(ceiling / 60_000)} minutes`}, its limit for these settings. The page, or this machine, kept the browser from finishing.`);
 
   try {
     // Ask the browser what it calls itself, so a suffix can be added without inventing the rest.
@@ -464,7 +509,8 @@ export async function audit(options: AuditOptions): Promise<Report> {
       raw: options.raw ?? false,
       headless: options.headless ?? true,
       hostDelayMs,
-      navigationTimeoutMs: options.navigationTimeoutMs ?? DEFAULTS.navigationTimeoutMs,
+      navigationTimeoutMs,
+      maxDurationMs: ceiling,
       viewport: options.viewport ?? DEFAULTS.viewport,
       userAgent: suffix ? `${defaultAgent} ${suffix}` : defaultAgent,
       locale: options.locale ?? defaultLocale,
@@ -474,6 +520,7 @@ export async function audit(options: AuditOptions): Promise<Report> {
     const results: RunResult[] = [];
     for (let index = 1; index <= runs; index++) {
       const run = await runOnce(browser, url, settings, classifier, guard, index, progress);
+      if (clock.expired) throw stopped();
       results.push(run);
       // Blocked means stop, in whichever phase it happened. Asking again is what the block was for.
       if (run.phases.before.blocked || run.phases.reject.blocked || run.phases.accept.blocked) break;
@@ -493,6 +540,7 @@ export async function audit(options: AuditOptions): Promise<Report> {
       node: process.version,
       settleMs,
       redacted: !settings.raw,
+      sandbox,
       trackerLists: [
         { id: "duckduckgo-tracker-blocklists", commit: trackers.commit, licence: trackers.licence },
         { id: "adguard-cname-trackers", commit: cnameTargets.commit, licence: cnameTargets.licence },
@@ -508,10 +556,14 @@ export async function audit(options: AuditOptions): Promise<Report> {
       generatedAt: new Date().toISOString(),
       environment,
       runs: results,
-      limits: LIMITS,
+      limits: [...LIMITS, ...(browserName === "webkit" && !allowPrivate ? [WEBKIT_LIMIT] : []), ...(sandbox === "off" ? [NO_SANDBOX_LIMIT] : [])],
     });
+  } catch (error) {
+    if (clock.expired) throw stopped();
+    throw error;
   } finally {
-    await browser.close().catch(() => undefined);
+    clearTimeout(watchdog);
+    await within(browser.close().catch(() => undefined), 15_000, undefined);
     await guard.proxy?.close();
   }
 }

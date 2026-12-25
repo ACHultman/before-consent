@@ -27,9 +27,18 @@ describe("versions and pins", () => {
 
   it("pins the same mcp-pedant in the script, in CI and in the README's claim", () => {
     const fromScript = /mcp-pedant#(v[\d.]+)/.exec(pkg.scripts.pedant ?? "")?.[1];
-    const fromCi = /ACHultman\/mcp-pedant@(v[\d.]+)/.exec(read(".github/workflows/ci.yml"))?.[1];
+    // CI names the commit, with the tag beside it as a comment. Dependabot moves the two together.
+    const fromCi = /ACHultman\/mcp-pedant@[0-9a-f]{40} # (v[\d.]+)/.exec(read(".github/workflows/ci.yml"))?.[1];
     expect(fromScript).toBe("v0.3.0");
     expect(fromCi).toBe(fromScript);
+  });
+
+  it("names every action it runs by commit, with the version beside it", () => {
+    const files = [...readdirSync(`${root}.github/workflows`).map((name) => `.github/workflows/${name}`), "action.yml"];
+    const uses = files.flatMap((file) => [...read(file).matchAll(/^\s*(?:- )?uses: (.+)$/gm)].map((m) => m[1] ?? ""));
+    expect(uses.length).toBeGreaterThan(10);
+    // A tag can be moved to different code. A commit cannot. The one exception is this repository's own action, by path.
+    for (const use of uses) expect(use).toMatch(/^(\.\/|[\w.-]+\/[\w.-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+)$/);
   });
 
   it("ships what the install path needs", () => {

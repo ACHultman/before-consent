@@ -29,8 +29,8 @@ jobs:
     env:
       BEFORE_CONSENT_TEST_BROWSERS: ${{ matrix.browsers }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -49,8 +49,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -58,7 +58,7 @@ jobs:
       # The audit calls list_reports, which is read-only, and sends every tool
       # arguments its schema rejects. It never gets as far as loading a page.
       # The reviewer is pinned to a release tag so its rules hold still.
-      - uses: ACHultman/mcp-pedant@v0.3.0
+      - uses: ACHultman/mcp-pedant@4bab7d63df16e07fd724fd7bf104e7cc31af4bc9 # v0.3.0
         with:
           target: node dist/cli.js mcp
           fail-on: low
@@ -75,8 +75,8 @@ jobs:
       matrix:
         npm: [10, 11, 12]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - run: npm install -g npm@${{ matrix.npm }}
@@ -101,7 +101,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Serve a page with no third parties
         run: |
           mkdir -p "$RUNNER_TEMP/site"

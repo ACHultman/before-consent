@@ -33,7 +33,7 @@ export function summarise(report: Report): string {
   const env = report.environment;
   const lines = [
     `before-consent ${env.toolVersion}  ${report.url}`,
-    `${env.browser} ${env.browserVersion}, ${env.locale}, ${env.timezone}, ${report.stability.runs} ${report.stability.runs === 1 ? "run" : "runs"}`,
+    `${env.browser} ${env.browserVersion}${env.sandbox === "off" ? " (no sandbox)" : ""}, ${env.locale}, ${env.timezone}, ${report.stability.runs} ${report.stability.runs === 1 ? "run" : "runs"}`,
     "",
   ];
   for (const phase of PHASES) lines.push(...phaseLines(report, phase), "");

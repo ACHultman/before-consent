@@ -202,29 +202,42 @@ describe("things that are not TC strings", () => {
   });
 });
 
-describe("a string built to be expensive", () => {
-  it("cannot expand overlapping ranges past the id space", () => {
-    // 200 copies of the range 1..65535 in about a thousand characters. Expanded naively that is 13 million ids.
-    let bits = "";
-    const put = (value: number, width: number): void => {
+/** The fields before the vendor sections, as bits, with nothing consented. */
+function coreHead(put: (value: number, width: number) => void): void {
+  put(2, 6); // version
+  put(0, 36); // created
+  put(0, 36); // updated
+  put(1, 12); // cmpId
+  put(1, 12); // cmpVersion
+  put(0, 6); // consentScreen
+  put(4 * 64 + 13, 12); // "EN"
+  put(1, 12); // vendorListVersion
+  put(4, 6); // tcfPolicyVersion
+  put(1, 1); // isServiceSpecific
+  put(0, 1); // useNonStandardTexts
+  put(0, 12); // specialFeatureOptIns
+  put(0, 24); // purposesConsent
+  put(0, 24); // purposesLegitimateInterest
+  put(0, 1); // purposeOneTreatment
+  put(4 * 64 + 13, 12); // publisherCountryCode
+}
+
+function bitWriter(): { put: (value: number, width: number) => void; text: () => string } {
+  let bits = "";
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  return {
+    put: (value, width) => {
       bits += value.toString(2).padStart(width, "0");
-    };
-    put(2, 6); // version
-    put(0, 36); // created
-    put(0, 36); // updated
-    put(1, 12); // cmpId
-    put(1, 12); // cmpVersion
-    put(0, 6); // consentScreen
-    put(4 * 64 + 13, 12); // "EN"
-    put(1, 12); // vendorListVersion
-    put(4, 6); // tcfPolicyVersion
-    put(1, 1); // isServiceSpecific
-    put(0, 1); // useNonStandardTexts
-    put(0, 12); // specialFeatureOptIns
-    put(0, 24); // purposesConsent
-    put(0, 24); // purposesLegitimateInterest
-    put(0, 1); // purposeOneTreatment
-    put(4 * 64 + 13, 12); // publisherCountryCode
+    },
+    text: () => (bits.padEnd(Math.ceil(bits.length / 6) * 6, "0").match(/.{6}/g) ?? []).map((six) => alphabet[parseInt(six, 2)]).join(""),
+  };
+}
+
+describe("a string built to be expensive", () => {
+  it("refuses 200 copies of the range 1..65535 without expanding them", () => {
+    // About a thousand characters. Expanded naively that is 13 million ids.
+    const { put, text } = bitWriter();
+    coreHead(put);
     put(65535, 16); // maxVendorId
     put(1, 1); // range encoding
     put(200, 12); // entries
@@ -236,14 +249,64 @@ describe("a string built to be expensive", () => {
     put(0, 16); // vendor legitimate interest: max id 0
     put(0, 1);
     put(0, 12); // no publisher restrictions
-    bits = bits.padEnd(Math.ceil(bits.length / 6) * 6, "0");
-    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    const text = (bits.match(/.{6}/g) ?? []).map((six) => alphabet[parseInt(six, 2)]).join("");
+    const started = Date.now();
+    expect(() => decodeTcString(text())).toThrow(/expand to more ids/);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  it("refuses 1,800 publisher restrictions that each name every vendor", () => {
+    // Found in the second review: 15,944 characters, under the length cap, that v0.1.0 decoded
+    // into 118 million ids. It took three seconds and 1.1 GB, in the process running the tool.
+    const { put, text } = bitWriter();
+    coreHead(put);
+    put(0, 16); // no vendor consents
+    put(0, 1);
+    put(0, 16); // no vendor legitimate interests
+    put(0, 1);
+    put(1800, 12);
+    for (let i = 0; i < 1800; i++) {
+      put(i % 64, 6); // purpose
+      put(0, 2); // restriction type
+      put(1, 12); // one entry
+      put(1, 1); // a range
+      put(1, 16);
+      put(65535, 16);
+    }
+    const string = text();
+    expect(string.length).toBeLessThan(16_384);
     const before = process.memoryUsage().heapUsed;
-    const tc = decodeTcString(text);
-    expect(tc.vendorConsents).toHaveLength(65535);
-    expect(tc.vendorConsents[0]).toBe(1);
-    expect(tc.vendorConsents.at(-1)).toBe(65535);
-    expect(process.memoryUsage().heapUsed - before).toBeLessThan(60 * 1024 * 1024);
+    const started = Date.now();
+    expect(() => decodeTcString(string)).toThrow(TcStringError);
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(40 * 1024 * 1024);
+  });
+
+  it("still decodes the largest string a real platform could write", () => {
+    // Every vendor id up to 2,000 with consent and legitimate interest, and twelve restrictions naming all of them.
+    const { put, text } = bitWriter();
+    coreHead(put);
+    for (let section = 0; section < 2; section++) {
+      put(2000, 16);
+      put(1, 1);
+      put(1, 12);
+      put(1, 1);
+      put(1, 16);
+      put(2000, 16);
+    }
+    put(12, 12);
+    for (let purpose = 1; purpose <= 12; purpose++) {
+      put(purpose, 6);
+      put(1, 2);
+      put(1, 12);
+      put(1, 1);
+      put(1, 16);
+      put(2000, 16);
+    }
+    const tc = decodeTcString(text());
+    expect(tc.vendorConsents).toHaveLength(2000);
+    expect(tc.vendorLegitimateInterests.at(-1)).toBe(2000);
+    expect(tc.publisherRestrictions).toHaveLength(12);
+    expect(tc.publisherRestrictions[11]).toMatchObject({ purposeId: 12, restrictionType: 1 });
+    expect(tc.publisherRestrictions[11]?.vendorIds).toHaveLength(2000);
   });
 });

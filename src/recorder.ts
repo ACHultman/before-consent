@@ -6,8 +6,8 @@ import { registrableDomain, type Classifier } from "./classify.js";
 import { instrument, type PageEvent } from "./inject.js";
 import { checkUrl, isPrivateAddress, type GuardOptions } from "./netguard.js";
 import { clean, redactUrl } from "./redact.js";
-import type { CookieRecord, FingerprintRecord, Phase, RequestRecord, StorageRecord } from "./types.js";
-import { within } from "./within.js";
+import type { BrowserName, CookieRecord, FingerprintRecord, Phase, RequestRecord, StorageRecord } from "./types.js";
+import { Deadline, MAX_FRAMES, within } from "./within.js";
 
 /**
  * Attaches to one browser context (one clean profile) and writes down what
@@ -17,6 +17,35 @@ import { within } from "./within.js";
 
 const MAX_REQUESTS = 5000;
 const MAX_EVENTS = 3000;
+/** Initiators waiting to be matched to a request. Past this the page is flooding, and the request list is cut off anyway. */
+const MAX_INITIATORS = 2 * MAX_REQUESTS;
+
+/**
+ * WebKit sends WebSockets and WebRTC straight to the network, not through the proxy it was given.
+ * That was measured, not read: on macOS a page's ws:// and wss:// connections, a socket opened in a
+ * worker, and WebRTC's STUN and TURN traffic all reached a listener on a private address with the
+ * guard proxy in place. Nothing in Playwright's WebKit turns that off, so in a WebKit run that is
+ * meant to refuse private addresses these APIs are taken away from the page before its scripts run.
+ * Workers go with them because a worker has its own WebSocket that no page script can remove.
+ */
+export const WEBKIT_REMOVED = ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel", "RTCIceTransport", "RTCDtlsTransport", "RTCSctpTransport", "Worker", "SharedWorker"];
+export const WEBKIT_WS_REASON = "a WebSocket, which WebKit would connect without this tool's address check";
+
+/** Runs in every frame, before the page's scripts. Serialised, so it refers to nothing outside itself. */
+export function removeGlobals(names: string[]): void {
+  for (const name of names) {
+    try {
+      Reflect.deleteProperty(window, name);
+    } catch {
+      // Not configurable. The definition below still hides it.
+    }
+    try {
+      Object.defineProperty(window, name, { value: undefined, configurable: false, writable: false });
+    } catch {
+      // Already gone and frozen.
+    }
+  }
+}
 const FP_APIS = new Set(["canvas", "fonts", "webgl", "audio", "webrtc", "navigator", "battery", "media-devices"]);
 
 interface Draft {
@@ -82,6 +111,7 @@ export class Recorder {
   private cookieWrites = new Map<string, Map<string, string>>();
   private refused = new Map<string, { host: string; reason: string; count: number }>();
   private initiators = new Map<string, CdpInitiator[]>();
+  private initiatorCount = 0;
   private byRequest = new WeakMap<Request, Draft>();
   private sessions: CDPSession[] = [];
   private seq = { r: 0, c: 0, s: 0, f: 0 };
@@ -94,10 +124,18 @@ export class Recorder {
     private readonly classifier: Classifier,
     private readonly guard: GuardOptions,
     private readonly raw: boolean,
-    private readonly useCdp: boolean,
+    browser: BrowserName,
     /** The guard proxy's endpoint, when there is one. A response from there went through the address check. */
     private readonly proxy: { ip: string; port: number } | null = null,
-  ) {}
+  ) {
+    this.useCdp = browser === "chromium";
+    this.sealed = browser === "webkit" && !guard.allowPrivate;
+  }
+
+  /** Initiator stacks come from the DevTools protocol, which only Chromium speaks. */
+  private readonly useCdp: boolean;
+  /** WebKit, in a run that refuses private addresses: the APIs that go around the proxy are removed. */
+  readonly sealed: boolean;
 
   get wasTruncated(): boolean {
     return this.truncated;
@@ -109,9 +147,16 @@ export class Recorder {
       this.onPageEvent(source.frame, event);
     });
     await context.addInitScript(instrument, this.binding);
+    if (this.sealed) await context.addInitScript(removeGlobals, WEBKIT_REMOVED);
 
     await context.route("**/*", async (route) => {
       const request = route.request();
+      // WebKit shows a handler the page's own blob: and data: URLs. They are the page's memory, not the
+      // network, and refusing them broke every worker made from a blob in WebKit.
+      if (/^(blob|data):/i.test(request.url())) {
+        await route.continue().catch(() => undefined);
+        return;
+      }
       const verdict = await checkUrl(request.url(), this.guard);
       if (verdict.allowed) {
         await route.continue().catch(() => undefined);
@@ -121,6 +166,12 @@ export class Recorder {
       await route.abort("blockedbyclient").catch(() => undefined);
     });
     await context.routeWebSocket(/.*/, async (socket) => {
+      if (this.sealed) {
+        // Not connected at all: letting the page's own socket through is the thing that cannot be checked here.
+        this.refuse(socket.url(), WEBKIT_WS_REASON);
+        await socket.close({ code: 1008, reason: "refused" }).catch(() => undefined);
+        return;
+      }
       const verdict = await checkUrl(socket.url(), this.guard);
       if (verdict.allowed) {
         socket.connectToServer();
@@ -176,6 +227,9 @@ export class Recorder {
       const session = await this.context.newCDPSession(page);
       this.sessions.push(session);
       session.on("Network.requestWillBeSent", (event: { request: { url: string }; initiator?: CdpInitiator }) => {
+        // Held only until the phase is captured. A page that floods requests fills the request cap and stops adding here too.
+        if (this.initiatorCount >= MAX_INITIATORS) return;
+        this.initiatorCount++;
         const list = this.initiators.get(event.request.url) ?? [];
         list.push(event.initiator ?? {});
         this.initiators.set(event.request.url, list);
@@ -237,7 +291,8 @@ export class Recorder {
         request
           .allHeaders()
           .then((headers) => {
-            record.sentCookies = cookieNames(headers.cookie);
+            // Sorted: the order in the header is the order the cookies were made in, which two scripts racing can swap between runs.
+            record.sentCookies = cookieNames(headers.cookie).sort();
           })
           .catch(() => undefined),
       );
@@ -355,13 +410,19 @@ export class Recorder {
     this.phaseStart = Date.now();
     // Initiators are matched to requests by URL, so ones left over from an earlier stretch would attach to the wrong request.
     this.initiators.clear();
+    this.initiatorCount = 0;
   }
 
   /** What is in localStorage and sessionStorage right now, in every frame that will say. */
   private async storageSnapshot(): Promise<{ kind: "localStorage" | "sessionStorage"; origin: string; key: string; len: number }[]> {
     const found: { kind: "localStorage" | "sessionStorage"; origin: string; key: string; len: number }[] = [];
-    for (const page of this.context.pages()) {
-      for (const frame of page.frames()) {
+    // Every frame is asked in turn, and a page decides how many frames it has and whether they answer.
+    const deadline = new Deadline(10_000);
+    // Two frames in a row that do not answer is a page that is not answering. The rest would say the same, slowly.
+    let silent = 0;
+    for (const page of this.context.pages().slice(0, 10)) {
+      for (const frame of page.frames().slice(0, MAX_FRAMES)) {
+        if (deadline.over || silent >= 2) return found;
         let origin: string;
         try {
           origin = new URL(frame.url()).origin;
@@ -369,6 +430,7 @@ export class Recorder {
           continue;
         }
         if (!origin.startsWith("http")) continue;
+        const reply = { answered: true };
         const items = await Promise.race([
           frame.evaluate(() => {
             const out: [string, string, number][] = [];
@@ -386,9 +448,11 @@ export class Recorder {
             return out;
           }),
           new Promise<[string, string, number][]>((resolve) => setTimeout(() => {
+            reply.answered = false;
             resolve([]);
-          }, 1500)),
+          }, deadline.cap(1500))),
         ]).catch(() => [] as [string, string, number][]);
+        silent = reply.answered ? 0 : silent + 1;
         for (const [kind, key, len] of items) {
           if (kind === "localStorage" || kind === "sessionStorage") found.push({ kind, origin, key: clean(key, 200), len: Number.isFinite(len) ? len : 0 });
         }
@@ -525,7 +589,8 @@ export class Recorder {
   }
 
   async detach(): Promise<void> {
-    await Promise.allSettled(this.sessions.map((session) => session.detach()));
+    // A page that has taken its main thread does not answer a detach either. Closing the context ends the sessions anyway.
+    await within(Promise.allSettled(this.sessions.map((session) => session.detach())), 2000, []);
   }
 }
 

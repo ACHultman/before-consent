@@ -33,6 +33,9 @@ export interface CnameTargets {
   targets: Record<string, string>;
 }
 
+/** A DNS name as letters, digits, hyphens and underscores in dot-separated labels. What a report will print. */
+const HOSTNAME = /^(?=.{1,253}$)[a-z0-9_]([a-z0-9_-]{0,62})(\.[a-z0-9_]([a-z0-9_-]{0,62}))*$/;
+
 const EMPTY_TRACKERS: TrackerList = { source: "", commit: "", licence: "", trackers: {}, owners: {} };
 
 function readJson(path: string | URL): unknown {
@@ -197,6 +200,11 @@ export class Classifier {
     } catch {
       return result;
     }
+    // A CNAME target is whatever the zone's owner typed, and DNS allows any bytes in a label. Only names
+    // that look like hostnames are kept, and the chain is cut at the first one that does not.
+    const bad = chain.findIndex((name) => !HOSTNAME.test(name));
+    if (bad >= 0) chain = chain.slice(0, bad);
+    chain = chain.slice(0, 8);
     if (chain.length === 0) return result;
     result.cnameChain = chain;
     for (const target of chain) {

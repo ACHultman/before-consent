@@ -215,6 +215,12 @@ export interface Environment {
   node: string;
   settleMs: number;
   redacted: boolean;
+  /**
+   * Whether the browser's process sandbox was on. "on" and "off" are Chromium, which this tool starts
+   * with its sandbox and without only when the machine cannot run one. Firefox and WebKit run as
+   * Playwright ships them, which this tool does not change or check.
+   */
+  sandbox: "on" | "off" | "engine default";
   trackerLists: { id: string; commit: string; licence: string }[];
   /** Fixed sentence. Results depend on where the run connected from. */
   vantage: string;

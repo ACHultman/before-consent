@@ -156,6 +156,22 @@ const bool = (value: unknown): boolean => value === true;
 const count = (value: unknown): number => (typeof value === "number" && Number.isInteger(value) && value >= 0 && value < 100_000 ? value : 0);
 const word = (value: unknown): string => (typeof value === "string" && /^[a-z_]{1,24}$/.test(value) ? value : "");
 const GROUP = /^[A-Za-z0-9_-]{1,24}$/;
+/**
+ * Group ids as OneTrust writes them: a short prefix and a number ("C0002", "BG12", "4"), or one of its
+ * fixed names. Only these are printed. The cookie is the page's to write, and an id is otherwise a free
+ * word: a hundred of them, comma-separated, read as a sentence in a line this tool calls its own.
+ */
+const PRINTABLE_GROUP = /^(?:[A-Za-z]{0,6}[0-9]{1,6}|SSPD_BG|SPD_BG|IAB2?V?2?_[0-9]{1,4})$/;
+const TC_EVENTS = new Set(["tcloaded", "cmpuishown", "useractioncomplete"]);
+const CONSENT_MODE_VALUES = new Set(["granted", "denied"]);
+
+/** The ids that can be shown, and a count of the rest. */
+function printableGroups(ids: string[]): string {
+  const shown = ids.filter((id) => PRINTABLE_GROUP.test(id)).slice(0, 20);
+  const rest = ids.length - shown.length;
+  if (shown.length === 0) return rest === 0 ? "none" : `${rest} with ids not shown`;
+  return rest === 0 ? shown.join(", ") : `${shown.join(", ")} and ${rest} with ids not shown`;
+}
 
 /** OptanonConsent's groups parameter: "C0001:1,C0002:0". */
 export function parseOptanonGroups(cookieValue: string): { on: string[]; off: string[] } | null {
@@ -193,7 +209,9 @@ export async function readConsentState(page: Page, context: BrowserContext): Pro
   } catch {
     // Navigating, or the page broke the probe. Cookies can still be read.
   }
-  const cookies = await within(context.cookies(), 5000, []);
+  // Only the cookies the page itself would be sent. A consent cookie of the same name on some other
+  // site's domain, set by a frame or a request to it, is that site's record and not this one's.
+  const cookies = await within(context.cookies(page.url()).catch(() => []), 5000, []);
   const cookie = (name: string): string | null => cookies.find((c) => c.name === name)?.value ?? null;
 
   const state: ConsentState = {
@@ -212,7 +230,7 @@ export async function readConsentState(page: Page, context: BrowserContext): Pro
   if (typeof tcString === "string" && tcString.length > 0) {
     try {
       // Only an explicit false counts as "does not apply": many platforms leave the field out.
-      state.tc = { decoded: decodeTcString(tcString), raw: tcString, eventStatus: word(raw.tc?.eventStatus) || "unknown", gdprApplies: raw.tc?.gdprApplies !== false };
+      state.tc = { decoded: decodeTcString(tcString), raw: tcString, eventStatus: TC_EVENTS.has(word(raw.tc?.eventStatus)) ? word(raw.tc?.eventStatus) : "unknown", gdprApplies: raw.tc?.gdprApplies !== false };
     } catch (error) {
       state.tcError = error instanceof TcStringError ? error.message : "The TC string could not be decoded.";
     }
@@ -250,8 +268,10 @@ export async function readConsentState(page: Page, context: BrowserContext): Pro
   const levels = prefs ? parseTrustArcPrefs(prefs) : null;
   if (levels) state.trustarc = { levels };
   if (raw.consentMode) {
-    const ad = word(raw.consentMode.ad);
-    const analytics = word(raw.consentMode.analytics);
+    // Only the two values consent mode defines. Anything else the page pushed is not repeated.
+    const known = (value: unknown): string => (CONSENT_MODE_VALUES.has(word(value)) ? word(value) : "");
+    const ad = known(raw.consentMode.ad);
+    const analytics = known(raw.consentMode.analytics);
     if (ad || analytics) state.consentMode = { ad, analytics, updates: count(raw.consentMode.updates) };
   }
   return state;
@@ -350,7 +370,7 @@ export function judge(choice: "reject" | "accept", state: ConsentState, cmp: Cmp
   if (state.onetrust && (cmp === "onetrust" || state.onetrust.closed)) {
     const { on, off, closed } = state.onetrust;
     const optionalOn = on.filter((id) => !ONETRUST_NECESSARY.has(id));
-    const head = `OptanonConsent cookie: ${on.length} groups on (${on.join(", ") || "none"}), ${off.length} off`;
+    const head = `OptanonConsent cookie: ${on.length} groups on (${printableGroups(on)}), ${off.length} off`;
     if (!closed) evidence.push(`${head}. OptanonAlertBoxClosed is not set, so OneTrust has not recorded a choice.`);
     else if (choice === "reject") vote(optionalOn.length === 0 && off.length > 0, `${head}.`);
     else vote(off.length === 0 && on.length > 0, `${head}.`);

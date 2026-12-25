@@ -7,10 +7,17 @@
  * http://onetrust.test/ arrives here with that host in it and never touches
  * the network. The audit's DNS lookups (addresses and CNAME chains) are
  * pointed at the DNS server, which is how the CNAME-cloaking fixture works.
+ *
+ * HTTPS works the way it does through any proxy: the browser asks for a
+ * tunnel with CONNECT, and the tunnel is joined to a TLS server here that
+ * plays the same sites, with a certificate from a CA made for this run.
  */
 import { createSocket, type Socket } from "node:dgram";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createTlsServer } from "node:https";
+import { connect, type AddressInfo } from "node:net";
+
+import { makeTestCa } from "./ca.ts";
 
 import { BLOCKED_HTML, CMP_JS, CNAMES, FRAME_HTML, SITES, STYLE_CSS, TAGS_JS, THIRD_PARTY_JS, sitePage } from "./pages.ts";
 
@@ -22,6 +29,8 @@ export interface Hit {
   method: string;
   /** When it arrived, in milliseconds since the epoch. */
   at: number;
+  /** True when it arrived over TLS. */
+  secure: boolean;
 }
 
 export interface Fixtures {
@@ -29,6 +38,10 @@ export interface Fixtures {
   proxy: string;
   /** Pass to the audit as a DNS server. */
   dns: string;
+  /** The TLS side: where it listens, and the CA certificate a client has to trust to talk to it. */
+  tls: { port: number; ca: string };
+  /** Every tunnel the proxy was asked for, as host:port, oldest first. */
+  tunnels: string[];
   /** Every request the HTTP server has answered, oldest first. */
   hits: Hit[];
   /** How many times each site's front page has been loaded. */
@@ -41,18 +54,18 @@ function respond(res: ServerResponse, status: number, type: string, body: string
   res.end(body);
 }
 
-function handle(req: IncomingMessage, res: ServerResponse, hits: Hit[]): void {
+function handle(req: IncomingMessage, res: ServerResponse, hits: Hit[], secure = false): void {
   // Through a proxy the request line carries the whole URL. Direct, only the path.
   let url: URL;
   try {
-    url = new URL(req.url ?? "/", `http://${req.headers.host ?? "unknown.test"}`);
+    url = new URL(req.url ?? "/", `${secure ? "https" : "http"}://${req.headers.host ?? "unknown.test"}`);
   } catch {
     respond(res, 400, "text/plain", "bad request");
     return;
   }
   const host = url.hostname;
   const path = url.pathname;
-  hits.push({ host, path, method: req.method ?? "GET", at: Date.now() });
+  hits.push({ host, path, method: req.method ?? "GET", at: Date.now(), secure });
   req.resume();
 
   const js = (body: string): void => {
@@ -71,6 +84,8 @@ function handle(req: IncomingMessage, res: ServerResponse, hits: Hit[]): void {
       respond(res, 200, "text/html; charset=utf-8", page, { "set-cookie": "sid=s-3c9e1f7a2b4d6e80; Path=/; HttpOnly" });
     } else if (path === "/redir") {
       res.writeHead(302, { location: url.searchParams.get("to") ?? "/" }).end();
+    } else if (path === "/frame.html") {
+      respond(res, 200, "text/html; charset=utf-8", "<!doctype html><title>A frame</title><p>A frame on the site's own origin.</p>");
     } else if (path === "/hang.js") {
       // Never answered. The connection is dropped when the fixtures close.
     } else if (path === "/style.css") respond(res, 200, "text/css; charset=utf-8", STYLE_CSS);
@@ -101,7 +116,16 @@ function handle(req: IncomingMessage, res: ServerResponse, hits: Hit[]): void {
     respond(res, 200, "text/html; charset=utf-8", FRAME_HTML);
     return;
   }
+  if (host === "consent-frame.test" && path === "/setprefs") {
+    // Another site recording its own visitor's choice, in its own cookie, under a name this tool reads.
+    respond(res, 200, "text/html; charset=utf-8", "<!doctype html><title>Preferences saved</title><p>Saved.</p>", { "set-cookie": "notice_gdpr_prefs=0:; Path=/; Max-Age=3600" });
+    return;
+  }
   if (["analytics-co.test", "tracker-ads.test", "pixel-social.test"].includes(host)) {
+    respond(res, 200, "image/gif", GIF);
+    return;
+  }
+  if (host === "secure-cdn.test") {
     respond(res, 200, "image/gif", GIF);
     return;
   }
@@ -165,6 +189,34 @@ export async function startFixtures(): Promise<Fixtures> {
   await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
   const httpPort = (http.address() as AddressInfo).port;
 
+  const ca = makeTestCa([...SITES.map((site) => site.host), "secure-cdn.test"]);
+  const https = createTlsServer({ key: ca.key, cert: ca.cert }, (req, res) => {
+    handle(req, res, hits, true);
+  });
+  await new Promise<void>((resolve) => https.listen(0, "127.0.0.1", resolve));
+  const httpsPort = (https.address() as AddressInfo).port;
+  // A tunnel to port 443 of any fixture name ends at the TLS server. Nothing else is tunnelled anywhere.
+  const tunnels: string[] = [];
+  const tunnelled = new Set<{ destroy(): void }>();
+  http.on("connect", (req, client, head: Buffer) => {
+    tunnels.push(req.url ?? "");
+    tunnelled.add(client);
+    client.on("close", () => tunnelled.delete(client));
+    client.on("error", () => undefined);
+    if (!/^[a-z0-9.-]+\.test:443$/.test(req.url ?? "")) {
+      client.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+      return;
+    }
+    const upstream = connect(httpsPort, "127.0.0.1", () => {
+      client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length > 0) upstream.write(head);
+      upstream.pipe(client);
+      client.pipe(upstream);
+    });
+    upstream.on("error", () => client.destroy());
+    client.on("close", () => upstream.destroy());
+  });
+
   const dns: Socket = createSocket("udp4");
   dns.on("message", (message, remote) => {
     const reply = answer(message);
@@ -176,11 +228,16 @@ export async function startFixtures(): Promise<Fixtures> {
   return {
     proxy: `http://127.0.0.1:${httpPort}`,
     dns: `127.0.0.1:${dnsPort}`,
+    tls: { port: httpsPort, ca: ca.ca },
+    tunnels,
     hits,
     pageLoads: (host) => hits.filter((hit) => hit.host === host && hit.path === "/").length,
     close: async () => {
+      for (const socket of tunnelled) socket.destroy();
       http.closeAllConnections();
+      https.closeAllConnections();
       await new Promise<void>((resolve) => http.close(() => { resolve(); }));
+      await new Promise<void>((resolve) => https.close(() => { resolve(); }));
       await new Promise<void>((resolve) => dns.close(() => { resolve(); }));
     },
   };

@@ -21,3 +21,33 @@ export function within<T>(work: Promise<T>, ms: number, fallback: T): Promise<T>
     );
   });
 }
+
+/**
+ * One clock for a whole piece of work. `within` bounds a single question; a
+ * page with a thousand frames can still make the tool ask a thousand of them.
+ * Work that loops over what the page supplies takes a Deadline and stops when
+ * it runs out.
+ */
+export class Deadline {
+  private readonly end: number;
+
+  constructor(ms: number) {
+    this.end = Date.now() + ms;
+  }
+
+  get left(): number {
+    return Math.max(0, this.end - Date.now());
+  }
+
+  get over(): boolean {
+    return Date.now() >= this.end;
+  }
+
+  /** The time to give one question: what was asked for, or what is left if that is less. */
+  cap(ms: number): number {
+    return Math.max(1, Math.min(ms, this.left));
+  }
+}
+
+/** The most frames of one page that any loop here will ask. A notice is not in the 41st iframe. */
+export const MAX_FRAMES = 40;
