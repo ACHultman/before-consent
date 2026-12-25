@@ -1,0 +1,174 @@
+/**
+ * The fixture harness: one HTTP server on 127.0.0.1 that plays every site
+ * and every third party, and one DNS server on 127.0.0.1 that answers for
+ * them.
+ *
+ * The browser is pointed at the HTTP server as its proxy, so a request for
+ * http://onetrust.test/ arrives here with that host in it and never touches
+ * the network. The audit's DNS lookups (addresses and CNAME chains) are
+ * pointed at the DNS server, which is how the CNAME-cloaking fixture works.
+ */
+import { createSocket, type Socket } from "node:dgram";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+
+import { BLOCKED_HTML, CMP_JS, CNAMES, FRAME_HTML, SITES, STYLE_CSS, TAGS_JS, THIRD_PARTY_JS, sitePage } from "./pages.ts";
+
+const GIF = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+
+export interface Hit {
+  host: string;
+  path: string;
+  method: string;
+}
+
+export interface Fixtures {
+  /** Pass to Playwright as launch.proxy.server. */
+  proxy: string;
+  /** Pass to the audit as a DNS server. */
+  dns: string;
+  /** Every request the HTTP server has answered, oldest first. */
+  hits: Hit[];
+  /** How many times each site's front page has been loaded. */
+  pageLoads(host: string): number;
+  close(): Promise<void>;
+}
+
+function respond(res: ServerResponse, status: number, type: string, body: string | Buffer, headers: Record<string, string> = {}): void {
+  res.writeHead(status, { "content-type": type, "cache-control": "no-store", "content-length": Buffer.byteLength(body), ...headers });
+  res.end(body);
+}
+
+function handle(req: IncomingMessage, res: ServerResponse, hits: Hit[]): void {
+  // Through a proxy the request line carries the whole URL. Direct, only the path.
+  let url: URL;
+  try {
+    url = new URL(req.url ?? "/", `http://${req.headers.host ?? "unknown.test"}`);
+  } catch {
+    respond(res, 400, "text/plain", "bad request");
+    return;
+  }
+  const host = url.hostname;
+  const path = url.pathname;
+  hits.push({ host, path, method: req.method ?? "GET" });
+  req.resume();
+
+  const js = (body: string): void => {
+    respond(res, 200, "text/javascript; charset=utf-8", body);
+  };
+  const site = SITES.find((s) => s.host === host);
+  if (site) {
+    if (path === "/") {
+      respond(res, 200, "text/html; charset=utf-8", sitePage(site), { "set-cookie": "sid=s-3c9e1f7a2b4d6e80; Path=/; HttpOnly" });
+    } else if (path === "/style.css") respond(res, 200, "text/css; charset=utf-8", STYLE_CSS);
+    else if (path === "/tags.js") js(TAGS_JS);
+    else if (path === "/favicon.ico") respond(res, 204, "image/x-icon", "");
+    else respond(res, 404, "text/plain", "not found");
+    return;
+  }
+  if (host === "blocked.test") {
+    respond(res, 403, "text/html; charset=utf-8", BLOCKED_HTML);
+    return;
+  }
+  if (host.startsWith("metrics.") && SITES.some((s) => `metrics.${s.host}` === host)) {
+    if (path === "/m.js") js(THIRD_PARTY_JS["*/m.js"] ?? "");
+    else respond(res, 200, "image/gif", GIF);
+    return;
+  }
+  const script = THIRD_PARTY_JS[`${host}${path}`];
+  if (script !== undefined) {
+    js(script);
+    return;
+  }
+  if (host === "consent-platform.test" && path === "/cmp.js") {
+    js(CMP_JS);
+    return;
+  }
+  if (host === "consent-frame.test" && path === "/notice.html") {
+    respond(res, 200, "text/html; charset=utf-8", FRAME_HTML);
+    return;
+  }
+  if (["analytics-co.test", "tracker-ads.test", "pixel-social.test"].includes(host)) {
+    respond(res, 200, "image/gif", GIF);
+    return;
+  }
+  if (host === "sync.tracker-ads.test") {
+    respond(res, 204, "text/plain", "");
+    return;
+  }
+  respond(res, 404, "text/plain", "not found");
+}
+
+// ---- DNS --------------------------------------------------------------------
+
+function encodeName(name: string): Buffer {
+  const parts = name.split(".").filter(Boolean);
+  return Buffer.concat([...parts.map((part) => Buffer.concat([Buffer.from([part.length]), Buffer.from(part, "ascii")])), Buffer.from([0])]);
+}
+
+/** Answer one query. A for any .test name is 127.0.0.1; CNAME for the names in CNAMES; nothing else exists. */
+function answer(query: Buffer): Buffer | null {
+  if (query.length < 17) return null;
+  let offset = 12;
+  const labels: string[] = [];
+  for (;;) {
+    const length = query[offset];
+    if (length === undefined || length > 63) return null;
+    offset++;
+    if (length === 0) break;
+    labels.push(query.subarray(offset, offset + length).toString("ascii").toLowerCase());
+    offset += length;
+  }
+  const qtype = query.readUInt16BE(offset);
+  const question = query.subarray(12, offset + 4);
+  const name = labels.join(".");
+  const records: Buffer[] = [];
+  const record = (type: number, data: Buffer): Buffer => {
+    const head = Buffer.alloc(10);
+    head.writeUInt16BE(type, 0);
+    head.writeUInt16BE(1, 2);
+    head.writeUInt32BE(60, 4);
+    head.writeUInt16BE(data.length, 8);
+    // 0xc00c points back at the name in the question.
+    return Buffer.concat([Buffer.from([0xc0, 0x0c]), head, data]);
+  };
+  const alias = CNAMES[name];
+  const known = name.endsWith(".test");
+  if (qtype === 5 && alias) records.push(record(5, encodeName(alias)));
+  else if (qtype === 1 && known) records.push(record(1, Buffer.from([127, 0, 0, 1])));
+  const header = Buffer.alloc(12);
+  query.copy(header, 0, 0, 2);
+  header.writeUInt16BE(known ? 0x8180 : 0x8183, 2); // NOERROR, or NXDOMAIN
+  header.writeUInt16BE(1, 4);
+  header.writeUInt16BE(records.length, 6);
+  return Buffer.concat([header, question, ...records]);
+}
+
+export async function startFixtures(): Promise<Fixtures> {
+  const hits: Hit[] = [];
+  const http: Server = createServer((req, res) => {
+    handle(req, res, hits);
+  });
+  await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+  const httpPort = (http.address() as AddressInfo).port;
+
+  const dns: Socket = createSocket("udp4");
+  dns.on("message", (message, remote) => {
+    const reply = answer(message);
+    if (reply) dns.send(reply, remote.port, remote.address);
+  });
+  await new Promise<void>((resolve) => dns.bind(0, "127.0.0.1", resolve));
+  const dnsPort = dns.address().port;
+
+  return {
+    proxy: `http://127.0.0.1:${httpPort}`,
+    dns: `127.0.0.1:${dnsPort}`,
+    hits,
+    pageLoads: (host) => hits.filter((hit) => hit.host === host && hit.path === "/").length,
+    close: async () => {
+      http.closeAllConnections();
+      await new Promise<void>((resolve) => http.close(() => resolve()));
+      await new Promise<void>((resolve) => dns.close(() => resolve()));
+    },
+  };
+}

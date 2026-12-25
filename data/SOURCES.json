@@ -1,0 +1,21 @@
+{
+  "retrieved": "2026-12-25",
+  "sources": [
+    {
+      "id": "duckduckgo-tracker-blocklists",
+      "repository": "duckduckgo/tracker-blocklists",
+      "commit": "d1cb6b9c3a5e232a04a0e516457a15b7d659fc7e",
+      "path": "web/v6/extension-tds.json",
+      "licence": "CC-BY-NC-SA-4.0",
+      "output": "trackers.json"
+    },
+    {
+      "id": "adguard-cname-trackers",
+      "repository": "AdguardTeam/cname-trackers",
+      "commit": "bf41e00d1496cf39c0ccd9897afd1135cf474efd",
+      "path": "script/src/cloaked-trackers.json",
+      "licence": "MIT",
+      "output": "cname-targets.json"
+    }
+  ]
+}

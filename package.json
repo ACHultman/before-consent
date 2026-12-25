@@ -1,0 +1,63 @@
+{
+  "name": "before-consent",
+  "version": "0.1.0",
+  "description": "Records what a web page sends, stores and loads before you touch its consent banner, and what changes after you reject. CLI, CI budget check and MCP server.",
+  "license": "MIT",
+  "author": "Adam Hultman",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ACHultman/before-consent.git"
+  },
+  "homepage": "https://achultman.github.io/before-consent/",
+  "bugs": "https://github.com/ACHultman/before-consent/issues",
+  "keywords": [
+    "privacy",
+    "consent",
+    "cookies",
+    "trackers",
+    "tcf",
+    "playwright",
+    "mcp",
+    "model-context-protocol"
+  ],
+  "type": "module",
+  "bin": {
+    "before-consent": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "data",
+    "action.yml"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:unit": "vitest run test/unit",
+    "check": "npm run lint && npm run typecheck && npm test",
+    "pedant": "npx -y --allow-git=root github:ACHultman/mcp-pedant#v0.3.0 --fail-on low --probe-writes -- node dist/cli.js mcp",
+    "update-lists": "node scripts/update-lists.mjs",
+    "demo": "node scripts/build-demo.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.6.0",
+    "playwright": "^1.50.0",
+    "tldts": "^7.0.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@iabtechlabtcf/core": "^1.5.23",
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@types/node": "^22.19.0",
+    "eslint": "^10.17.0",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.77.0",
+    "vitest": "^5.1.2"
+  }
+}
