@@ -291,7 +291,8 @@ export class Recorder {
         request
           .allHeaders()
           .then((headers) => {
-            record.sentCookies = cookieNames(headers.cookie);
+            // Sorted: the order in the header is the order the cookies were made in, which two scripts racing can swap between runs.
+            record.sentCookies = cookieNames(headers.cookie).sort();
           })
           .catch(() => undefined),
       );

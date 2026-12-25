@@ -15,7 +15,7 @@ A second pass over 0.1.0, looking for ways a page could hurt the person running 
 **Ways a page could hold or exhaust the tool**
 
 - **A consent string could make the decoder allocate over a gigabyte.** A TC string of about 16,000 characters with 1,800 publisher restrictions, each naming vendors 1 to 65,535, decoded into 118 million ids: 3.3 seconds and 1.15 GB in my measurement, from a string any page can hand to `__tcfapi`. The cap on ranges was per section, not per string. The decoder now has one budget of 200,000 ids for the whole string and refuses before expanding.
-- **A page could keep an audit running for many minutes, or for good.** A page that took the main thread and had a couple of dozen frames made every question the tool asked wait out its own timeout, per frame. The fixture for this, a busy loop and twenty-five frames, ran for more than eleven minutes on 0.1.0; it takes fifteen seconds now. There was no limit on the audit as a whole, and the MCP server runs one audit at a time, so one page could block the queue. There is now a three-second liveness check, a forty-frame cap, sixty seconds for a consent choice, bounded teardown, and a ceiling on the whole audit.
+- **A page could keep an audit running for many minutes, or for good.** A page that took the main thread and had a couple of dozen frames made every question the tool asked wait out its own timeout, per frame. The fixture for this, a busy loop and twenty-five frames, was still running after twenty-three minutes on 0.1.0, when I stopped it; it takes fifteen seconds now. There was no limit on the audit as a whole, and the MCP server runs one audit at a time, so one page could block the queue. There is now a three-second liveness check, a forty-frame cap, sixty seconds for a consent choice, bounded teardown, and a ceiling on the whole audit.
 
 **Clicks the good-citizen rules did not allow**
 
@@ -36,6 +36,7 @@ A second pass over 0.1.0, looking for ways a page could hurt the person running 
 - The HTML report lists the requests the tool refused, as SECURITY.md already said it did. In 0.1.0 they were only in the JSON.
 - In WebKit the tool refused the page's own `blob:` and `data:` URLs as "not http", which broke every worker made from a blob. They are let through now, in the runs where workers exist at all.
 - The report's environment records whether Chromium's sandbox was on.
+- The names of cookies sent with a request are listed in sorted order. They were in header order, which changed between two runs of the same page when two scripts raced to set a cookie. CI found that, in the new test that audits a fixture twice and compares.
 - Tests that were admitted gaps: the response-address check is now triggered for real in Chromium; the proxy's address pinning is tested against a resolver that changes its answer; HTTPS goes through the proxy's CONNECT path against fixtures with a certificate authority generated for each test run (no key is committed); and the address guard is tested in all three engines against listeners on private addresses, where 0.1.0 tested it in Chromium only.
 - Workflow actions are pinned to commits. Dependabot groups updates weekly and leaves `typescript` and `@types/node` majors to be done by hand.
 

@@ -296,7 +296,7 @@ describe.runIf(BROWSERS.includes("chromium"))("a page that will not let go", () 
     const started = Date.now();
     const report = await auditFixture(fx, trackers, "stall.test", { skipAccept: true });
     const elapsed = Date.now() - started;
-    // v0.1.0 asked each of the 26 frames each of its questions and waited out every timeout: more than eleven minutes.
+    // v0.1.0 asked each of the 26 frames each of its questions and waited out every timeout: still running after twenty-three minutes.
     expect(elapsed).toBeLessThan(45_000);
     const { before, reject } = report.runs[0]?.phases ?? {};
     expect(before).toMatchObject({ ran: true, blocked: null, mainStatus: 200 });
@@ -360,7 +360,8 @@ describe.runIf(BROWSERS.includes("chromium"))("two audits of the same fixture", 
       requests: p.requests
         .map((r) => `${r.method} ${r.url} ${r.status} ${r.resourceType} ${r.classification.party} ${r.classification.tracker} sent[${r.sentCookies.join(",")}] set[${r.setCookies.join(",")}] ${r.initiator.type} ${r.initiator.stack.join("<")}`)
         .sort(),
-      cookies: p.cookies.map((c) => `${c.name}@${c.domain} ${c.party} ${c.tracker} ${c.setByTracker} ${c.valueLength} ${c.setByScripts.join(",")} ${c.setByRequests.length}`),
+      // The jar's order is the browser's, and follows which of two racing scripts wrote first.
+      cookies: p.cookies.map((c) => `${c.name}@${c.domain} ${c.party} ${c.tracker} ${c.setByTracker} ${c.valueLength} ${c.setByScripts.join(",")} ${c.setByRequests.length}`).sort(),
       storage: p.storage.map((s) => `${s.kind} ${s.origin} ${s.key} ${s.valueLength} ${s.script} ${s.tracker}`).sort(),
       fingerprinting: p.fingerprinting.map((f) => `${f.api} ${f.signal} ${f.script} ${JSON.stringify(f.calls)}`).sort(),
     })),
