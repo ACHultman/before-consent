@@ -1,0 +1,15 @@
+{
+  "before": {
+    "maxTrackerRequests": 0,
+    "maxCloakedHosts": 0,
+    "maxFingerprintingLikely": 0,
+    "maxCookies": 1,
+    "allowCookies": ["session"],
+    "allowHosts": ["cdn.example.net"]
+  },
+  "afterReject": {
+    "maxTrackerRequests": 0,
+    "maxTrackerCookies": 0
+  },
+  "requireRejectVerified": true
+}

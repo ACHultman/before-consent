@@ -20,6 +20,8 @@ export interface Hit {
   host: string;
   path: string;
   method: string;
+  /** When it arrived, in milliseconds since the epoch. */
+  at: number;
 }
 
 export interface Fixtures {
@@ -50,7 +52,7 @@ function handle(req: IncomingMessage, res: ServerResponse, hits: Hit[]): void {
   }
   const host = url.hostname;
   const path = url.pathname;
-  hits.push({ host, path, method: req.method ?? "GET" });
+  hits.push({ host, path, method: req.method ?? "GET", at: Date.now() });
   req.resume();
 
   const js = (body: string): void => {
@@ -59,7 +61,10 @@ function handle(req: IncomingMessage, res: ServerResponse, hits: Hit[]): void {
   const site = SITES.find((s) => s.host === host);
   if (site) {
     if (path === "/") {
-      respond(res, 200, "text/html; charset=utf-8", sitePage(site), { "set-cookie": "sid=s-3c9e1f7a2b4d6e80; Path=/; HttpOnly" });
+      // flaky.test shows an ad tag on its first, third, fifth... load, like a site in an A/B test.
+      const loads = hits.filter((hit) => hit.host === host && hit.path === "/").length;
+      const page = host === "flaky.test" ? sitePage(site, loads % 2 === 1 ? ["ads"] : []) : sitePage(site);
+      respond(res, 200, "text/html; charset=utf-8", page, { "set-cookie": "sid=s-3c9e1f7a2b4d6e80; Path=/; HttpOnly" });
     } else if (path === "/style.css") respond(res, 200, "text/css; charset=utf-8", STYLE_CSS);
     else if (path === "/tags.js") js(TAGS_JS);
     else if (path === "/favicon.ico") respond(res, 204, "image/x-icon", "");
@@ -167,8 +172,8 @@ export async function startFixtures(): Promise<Fixtures> {
     pageLoads: (host) => hits.filter((hit) => hit.host === host && hit.path === "/").length,
     close: async () => {
       http.closeAllConnections();
-      await new Promise<void>((resolve) => http.close(() => resolve()));
-      await new Promise<void>((resolve) => dns.close(() => resolve()));
+      await new Promise<void>((resolve) => http.close(() => { resolve(); }));
+      await new Promise<void>((resolve) => dns.close(() => { resolve(); }));
     },
   };
 }

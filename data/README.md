@@ -7,7 +7,10 @@ The code in this repository is MIT. The two files here are not mine and keep the
 | `trackers.json` | [duckduckgo/tracker-blocklists](https://github.com/duckduckgo/tracker-blocklists), `web/v6/extension-tds.json`, which DuckDuckGo builds from [Tracker Radar](https://github.com/duckduckgo/tracker-radar) | CC BY-NC-SA 4.0. Copyright 2022 Duck Duck Go, Inc. |
 | `cname-targets.json` | [AdguardTeam/cname-trackers](https://github.com/AdguardTeam/cname-trackers), `script/src/cloaked-trackers.json` | MIT. Copyright 2021 Adguard Software Ltd. |
 
-The exact upstream commits are in `SOURCES.json` and repeated at the top of each file.
+The upstream commits, also in `SOURCES.json` and at the top of each file:
+
+- `duckduckgo/tracker-blocklists` at `d1cb6b9c3a5e232a04a0e516457a15b7d659fc7e`
+- `AdguardTeam/cname-trackers` at `bf41e00d1496cf39c0ccd9897afd1135cf474efd`
 
 ## What I changed
 

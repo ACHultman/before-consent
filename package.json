@@ -42,7 +42,7 @@
     "check": "npm run lint && npm run typecheck && npm test",
     "pedant": "npx -y --allow-git=root github:ACHultman/mcp-pedant#v0.3.0 --fail-on low --probe-writes -- node dist/cli.js mcp",
     "update-lists": "node scripts/update-lists.mjs",
-    "demo": "node scripts/build-demo.mjs"
+    "demo": "npm run build && node scripts/build-demo.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.6.0",

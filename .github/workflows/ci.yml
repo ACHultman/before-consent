@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Node ${{ matrix.node }} on ${{ matrix.os }} (${{ matrix.browsers }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux runs all three engines. macOS and Windows run the ones Playwright ships there without extra setup.
+          - { os: ubuntu-latest, node: 22, browsers: "chromium" }
+          - { os: ubuntu-latest, node: 24, browsers: "chromium,firefox,webkit" }
+          - { os: macos-latest, node: 24, browsers: "chromium,webkit" }
+          - { os: windows-latest, node: 24, browsers: "chromium,firefox" }
+    env:
+      BEFORE_CONSENT_TEST_BROWSERS: ${{ matrix.browsers }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      # npm ci runs the prepare script, which is the build.
+      - run: npm ci
+      - name: Install the browsers under test
+        shell: bash
+        run: npx playwright install --with-deps ${BEFORE_CONSENT_TEST_BROWSERS//,/ }
+      - run: npm run lint
+      - run: npm run typecheck
+      # Unit tests, then real browsers against the fixture sites on localhost. Nothing leaves the runner.
+      - run: npm test
+
+  pedant:
+    name: mcp-pedant audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # The audit calls list_reports, which is read-only, and sends every tool
+      # arguments its schema rejects. It never gets as far as loading a page.
+      # The reviewer is pinned to a release tag so its rules hold still.
+      - uses: ACHultman/mcp-pedant@v0.3.0
+        with:
+          target: node dist/cli.js mcp
+          fail-on: low
+          args: --probe-writes
+
+  install:
+    # GitHub is the only place this is published, so the install path is
+    # tested the way a user hits it: npx, a git spec, an empty cache.
+    name: Install from git, npm ${{ matrix.npm }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        npm: [10, 11, 12]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm install -g npm@${{ matrix.npm }}
+      - name: npx from this commit, in an empty directory with an empty cache
+        shell: bash
+        env:
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          want=$(node -p "require('./package.json').version")
+          cd "$(mktemp -d)"
+          # A 12-character SHA, because npm 10 cannot install a git spec
+          # pinned to a full 40-character one. --allow-git=root is what npm 12
+          # requires; 10 and 11 accept and ignore it.
+          got=$(npx -y --allow-git=root --cache "$RUNNER_TEMP/npm-cache" \
+            "github:${GITHUB_REPOSITORY}#${SHA:0:12}" --version)
+          echo "npm $(npm --version) installed $got, expected $want"
+          test "$got" = "$want"
+
+  action:
+    # The action, used the way a site owner would, against a page served on the runner.
+    name: The GitHub Action
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Serve a page with no third parties
+        run: |
+          mkdir -p "$RUNNER_TEMP/site"
+          echo '<!doctype html><title>Clean</title><h1>A page with nothing on it</h1>' > "$RUNNER_TEMP/site/index.html"
+          echo '{"before":{"maxThirdPartyRequests":0,"maxCookies":0}}' > "$RUNNER_TEMP/budget.json"
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory "$RUNNER_TEMP/site" &
+          sleep 1
+      - id: audit
+        uses: ./
+        with:
+          url: http://127.0.0.1:8765/
+          budget: ${{ runner.temp }}/budget.json
+          args: --allow-private --settle 1500 --no-accept
+          output-dir: ${{ runner.temp }}/report
+      - name: The budget passed and the reports were written
+        env:
+          VERDICT: ${{ steps.audit.outputs.exit-code }}
+          HTML: ${{ steps.audit.outputs.html }}
+          JSON: ${{ steps.audit.outputs.json }}
+        run: |
+          test "$VERDICT" = "0"
+          test -s "$HTML"
+          node -e 'const r=require(process.argv[1]); if (r.totals.before.thirdPartyRequests!==0) process.exit(1)' "$JSON"

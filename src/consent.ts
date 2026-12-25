@@ -185,7 +185,7 @@ function pick(args: { css: string; labels: string[] | null; needContext: boolean
   // A frame whose whole document is the notice: common for platforms that serve the banner from their own origin.
   let framedNotice = false;
   try {
-    framedNotice = window.top !== window.self && context.test((document.body.textContent ?? "").slice(0, 4000));
+    framedNotice = window.top !== window.self && context.test(document.body.textContent.slice(0, 4000));
   } catch {
     framedNotice = false;
   }
@@ -198,7 +198,7 @@ function pick(args: { css: string; labels: string[] | null; needContext: boolean
       const style = getComputedStyle(node);
       const overlay =
         style.position === "fixed" || style.position === "sticky" || node.getAttribute("role") === "dialog" || node.hasAttribute("aria-modal");
-      if (overlay && context.test((node.textContent ?? "").slice(0, 4000))) return true;
+      if (overlay && context.test(node.textContent.slice(0, 4000))) return true;
     }
     return false;
   };
@@ -221,7 +221,9 @@ function pick(args: { css: string; labels: string[] | null; needContext: boolean
   for (const el of all) {
     if (!visible(el) || !harmless(el)) continue;
     if (labels) {
+      // An empty string has to fall through to the next source, which ?? would not do.
       const label = normalise(
+        // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
         (el as HTMLElement).innerText || (el as HTMLInputElement).value || el.getAttribute("aria-label") || el.getAttribute("title") || "",
       );
       if (label.length === 0 || label.length > 60 || !labels.has(label)) continue;
@@ -245,7 +247,7 @@ async function findIn(frame: Frame, target: Target, needContext: boolean): Promi
       needContext,
       context: CONSENT_CONTEXT.source,
     });
-    const element = handle.asElement() as ElementHandle<Element> | null;
+    const element = handle.asElement();
     if (!element) {
       await handle.dispose();
       return null;

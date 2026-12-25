@@ -186,6 +186,7 @@ async function open(browser: Browser, settings: Settings, classifier: Classifier
   const recorder = new Recorder(context, prefix, classifier, guard, settings.raw, settings.browser === "chromium");
   await recorder.attach();
   const page = await context.newPage();
+  await recorder.watch(page);
   // A dialog would stall the page. Dismissing is the answer that agrees to nothing.
   page.on("dialog", (dialog) => {
     void dialog.dismiss().catch(() => undefined);
@@ -236,10 +237,10 @@ async function runOnce(browser: Browser, url: URL, settings: Settings, classifie
     const loaded = await load(a, url, settings, before);
     if (!loaded) {
       // Blocked or broken. Report that and stop: no retry, no second profile.
+      const capture = await a.recorder.capture("before");
+      before.refused = capture.refused;
       if (!a.recorder.rebound) {
-        const capture = await a.recorder.capture("before");
         before.requests = capture.requests;
-        before.refused = capture.refused;
         before.notes.push("The requests listed are what happened before the page was found to be blocked. They are not an audit of the site.");
       }
       reject.consent = skipped("The page did not load, so nothing was clicked.");
@@ -361,7 +362,7 @@ export async function audit(options: AuditOptions): Promise<Report> {
     // Ask the browser what it calls itself, so a suffix can be added without inventing the rest.
     const probe = await browser.newContext();
     const probePage = await probe.newPage();
-    const [defaultAgent, defaultTimezone, defaultLocale] = await probePage.evaluate(() => [
+    const [defaultAgent, defaultTimezone, defaultLocale] = await probePage.evaluate((): [string, string, string] => [
       navigator.userAgent,
       Intl.DateTimeFormat().resolvedOptions().timeZone,
       navigator.language,
@@ -381,9 +382,9 @@ export async function audit(options: AuditOptions): Promise<Report> {
       hostDelayMs,
       navigationTimeoutMs: options.navigationTimeoutMs ?? DEFAULTS.navigationTimeoutMs,
       viewport: options.viewport ?? DEFAULTS.viewport,
-      userAgent: suffix ? `${defaultAgent ?? ""} ${suffix}` : (defaultAgent ?? ""),
-      locale: options.locale ?? defaultLocale ?? "en-US",
-      timezone: options.timezone ?? defaultTimezone ?? "UTC",
+      userAgent: suffix ? `${defaultAgent} ${suffix}` : defaultAgent,
+      locale: options.locale ?? defaultLocale,
+      timezone: options.timezone ?? defaultTimezone,
     };
 
     const results: RunResult[] = [];
@@ -412,8 +413,9 @@ export async function audit(options: AuditOptions): Promise<Report> {
         { id: "duckduckgo-tracker-blocklists", commit: trackers.commit, licence: trackers.licence },
         { id: "adguard-cname-trackers", commit: cnameTargets.commit, licence: cnameTargets.licence },
       ],
-      vantage:
-        "Run from the user's own machine and network, with no proxy or VPN added by this tool. The network location is not recorded. Results depend on it.",
+      vantage: options.launch?.proxy
+        ? "Run through a proxy handed to the browser by this project's test hook. The requests did not come from this machine's own network."
+        : "Run from the user's own machine and network, with no proxy or VPN added by this tool. The network location is not recorded. Results depend on it.",
     };
     return analyse({
       id: randomUUID(),

@@ -13,6 +13,7 @@ const MAX_URL = 600;
 export function clean(value: string, max = 300): string {
   const stripped = value
     // C0 and C1 controls, zero-width characters, bidi controls, line and paragraph separators.
+    // eslint-disable-next-line no-control-regex -- control characters are exactly what this removes
     .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -21,7 +22,11 @@ export function clean(value: string, max = 300): string {
 
 /** A path segment that looks like an identifier: long, or mostly hex or base64. */
 function opaque(segment: string): boolean {
-  if (segment.length >= 40) return true;
+  if (segment.length >= 100) return true;
+  // A headline slug is long and is not an identifier: words joined by hyphens, few digits.
+  const digits = segment.replace(/\D/g, "").length;
+  const slug = /^[\p{L}\p{N}]+([-_.][\p{L}\p{N}]+)+$/u.test(segment) && digits / segment.length < 0.2;
+  if (segment.length >= 40) return !slug;
   if (segment.length >= 16 && /^[0-9a-f-]+$/i.test(segment)) return true;
   if (segment.length >= 24 && /^[A-Za-z0-9_\-+=%.]+$/.test(segment) && /\d/.test(segment) && /[A-Za-z]/.test(segment) && !segment.includes(".")) {
     return true;

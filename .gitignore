@@ -4,3 +4,4 @@ build
 *.tgz
 *.mcpb
 .DS_Store
+site/

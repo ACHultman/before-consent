@@ -44,6 +44,10 @@ export interface Site {
   /** A banner that records consent whatever was clicked. */
   ignoresReject?: boolean;
   blurb: string;
+  /** Extra markup for the page body. */
+  extra?: string;
+  /** Left out of the demo: it exists to test the tool, not to show a banner. */
+  internal?: boolean;
 }
 
 export const SITES: Site[] = [
@@ -61,6 +65,20 @@ export const SITES: Site[] = [
   { host: "cloak.test", title: "Saltwater Supply", lang: "en", cmp: "cloak", pre: ["cloak"], accept: ["ads"], reject: [], consentMode: true, blurb: "A first-party subdomain that is a DNS alias for an analytics company, loaded before any choice." },
   { host: "closed.test", title: "Quiet Corner", lang: "en", cmp: "closed", pre: [], accept: ["ads"], reject: [], blurb: "A banner inside a closed shadow root, which this tool cannot reach." },
   { host: "none.test", title: "Plain Page Press", lang: "en", cmp: "none", pre: ["analytics", "fingerprint"], accept: [], reject: [], blurb: "No banner at all. Analytics and a canvas fingerprint on load." },
+  { host: "flaky.test", title: "Sometimes Ads", lang: "en", cmp: "none", pre: [], accept: [], reject: [], internal: true, blurb: "Loads an ad tag on every other page load, to test the stability report." },
+  {
+    host: "guard.test",
+    title: "Reaches Inward",
+    lang: "en",
+    cmp: "none",
+    pre: [],
+    accept: [],
+    reject: [],
+    internal: true,
+    blurb: "A page that asks the browser for addresses on the visitor's own network.",
+    extra:
+      '<img src="http://127.0.0.1:9/probe.gif" alt=""><img src="http://[::1]:9/probe.gif" alt=""><img src="http://169.254.169.254/latest/meta-data/" alt=""><img src="http://internal.test/admin.gif" alt=""><img src="http://[::ffff:10.0.0.1]/x.gif" alt="">',
+  },
 ];
 
 /** Where the cloaked subdomain's CNAME points. The target is on the fixture tracker list. */
@@ -387,8 +405,8 @@ export const BLOCKED_HTML = `<!doctype html>
 
 const esc = (text: string): string => text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c] ?? c);
 
-export function sitePage(site: Site): string {
-  const config = { cmp: site.cmp, pre: site.pre, accept: site.accept, reject: site.reject, tcf: site.tcf ?? false, consentMode: site.consentMode ?? false, ignoresReject: site.ignoresReject ?? false };
+export function sitePage(site: Site, pre: Tag[] = site.pre): string {
+  const config = { cmp: site.cmp, pre, accept: site.accept, reject: site.reject, tcf: site.tcf ?? false, consentMode: site.consentMode ?? false, ignoresReject: site.ignoresReject ?? false };
   return `<!doctype html>
 <html lang="${site.lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(site.title)}</title>
@@ -400,6 +418,7 @@ export function sitePage(site: Site): string {
 <h1>${esc(site.title)}</h1>
 <p>${esc(site.blurb)}</p>
 <p>This page exists so that before-consent has something to audit without touching anyone's real site. Every company and identifier on it is made up.</p>
+${site.extra ?? ""}
 </main>
 <script>window.__site = ${JSON.stringify(config)};</script>
 <script src="/tags.js"></script>

@@ -97,8 +97,10 @@ export function instrument(bindingName: string): void {
     try {
       const descriptor = Object.getOwnPropertyDescriptor(proto, name);
       if (!descriptor?.get) return;
+      // The getter is only ever called through Reflect.apply with the caller's own `this`.
+      // eslint-disable-next-line @typescript-eslint/unbound-method
       descriptor.get = new Proxy(descriptor.get, {
-        apply(target, self, args: unknown[]) {
+        apply(target, self, args: unknown[]): unknown {
           try {
             before();
           } catch {
@@ -138,8 +140,9 @@ export function instrument(bindingName: string): void {
     const descriptor = Object.getOwnPropertyDescriptor(Document.prototype, "cookie");
     if (descriptor?.set) {
       let cookieBudget = 400;
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- called only through Reflect.apply
       descriptor.set = new Proxy(descriptor.set, {
-        apply(target, self, args: unknown[]) {
+        apply(target, self, args: unknown[]): unknown {
           try {
             if (cookieBudget-- > 0) {
               const name = text(args[0], 4096).split("=")[0]?.trim().slice(0, 200) ?? "";

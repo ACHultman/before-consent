@@ -1,0 +1,93 @@
+name: before-consent
+description: Audit what a page does before and after its consent notice, and fail the job when it goes over a budget.
+author: Adam Hultman
+branding:
+  icon: eye
+  color: gray-dark
+
+inputs:
+  url:
+    description: The page to audit. One URL. Nothing is crawled.
+    required: true
+  budget:
+    description: Path to a budget file. Without one the action reports and never fails on what it finds.
+    required: false
+    default: ""
+  runs:
+    description: How many times to repeat the audit (1 to 5). A budget is checked against every run.
+    required: false
+    default: "1"
+  browser:
+    description: chromium, firefox or webkit.
+    required: false
+    default: chromium
+  args:
+    description: Extra command-line arguments, separated by spaces, such as "--no-accept --settle 8000". No quoting.
+    required: false
+    default: ""
+  output-dir:
+    description: Where to write report.html and report.json.
+    required: false
+    default: before-consent-report
+  node-version:
+    description: The Node version to run with.
+    required: false
+    default: "24"
+
+outputs:
+  exit-code:
+    description: "0 passed, 1 over budget, 3 blocked, 4 budget undecided. See the README."
+    value: ${{ steps.run.outputs.exit-code }}
+  html:
+    description: Path of the HTML report.
+    value: ${{ steps.run.outputs.html }}
+  json:
+    description: Path of the JSON report.
+    value: ${{ steps.run.outputs.json }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: ${{ inputs.node-version }}
+    - name: Build before-consent
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      # npm ci runs the prepare script, which is the build.
+      run: npm ci --no-audit --no-fund
+    - name: Install the browser
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        BROWSER: ${{ inputs.browser }}
+      run: |
+        case "$BROWSER" in chromium|firefox|webkit) ;; *) echo "::error::browser has to be chromium, firefox or webkit"; exit 2 ;; esac
+        npx playwright install --with-deps "$BROWSER"
+    - name: Audit
+      id: run
+      shell: bash
+      # Inputs arrive as environment variables, never spliced into the script.
+      env:
+        BC_URL: ${{ inputs.url }}
+        BC_BUDGET: ${{ inputs.budget }}
+        BC_RUNS: ${{ inputs.runs }}
+        BC_BROWSER: ${{ inputs.browser }}
+        BC_ARGS: ${{ inputs.args }}
+        BC_OUT: ${{ inputs.output-dir }}
+        BC_BIN: ${{ github.action_path }}/dist/cli.js
+      run: |
+        mkdir -p "$BC_OUT"
+        set -- "$BC_URL" --github --runs "$BC_RUNS" --browser "$BC_BROWSER" --html "$BC_OUT/report.html" --json "$BC_OUT/report.json"
+        if [ -n "$BC_BUDGET" ]; then set -- "$@" --budget "$BC_BUDGET"; fi
+        # Word-split on purpose: args is a list of flags.
+        # shellcheck disable=SC2086
+        set -- "$@" $BC_ARGS
+        code=0
+        node "$BC_BIN" "$@" || code=$?
+        {
+          echo "exit-code=$code"
+          echo "html=$BC_OUT/report.html"
+          echo "json=$BC_OUT/report.json"
+        } >> "$GITHUB_OUTPUT"
+        exit "$code"

@@ -139,9 +139,20 @@ export class Recorder {
       if (draft) draft.record.failure = clean(request.failure()?.errorText ?? "failed", 80);
     });
     context.on("page", (page) => {
-      void this.onPage(page);
+      void this.watch(page);
     });
-    for (const page of context.pages()) await this.onPage(page);
+  }
+
+  private readonly watched = new Map<Page, Promise<void>>();
+
+  /** Start watching a page. Await this before navigating it, or the first requests have no initiator. */
+  watch(page: Page): Promise<void> {
+    let pending = this.watched.get(page);
+    if (!pending) {
+      pending = this.onPage(page);
+      this.watched.set(page, pending);
+    }
+    return pending;
   }
 
   private refuse(url: string, reason: string): void {
@@ -233,10 +244,11 @@ export class Recorder {
   }
 
   private onRequest(request: Request): void {
-    let frame: Frame | null = null;
+    let frame: Frame | null;
     try {
       frame = request.frame();
     } catch {
+      // A request from a worker has no frame.
       frame = null;
     }
     this.addRequest(request.url(), request.method(), request.resourceType(), frame, request);
