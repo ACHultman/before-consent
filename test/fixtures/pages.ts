@@ -43,6 +43,12 @@ export interface Site {
   consentMode?: boolean;
   /** A banner that records consent whatever was clicked. */
   ignoresReject?: boolean;
+  /**
+   * Ways a notice can look rejected without being rejected.
+   * "no-deny": the banner has no reject control at all.
+   * "dead-reject": the page announces "denied" at load, and its reject button does nothing.
+   */
+  quirk?: "no-deny" | "dead-reject";
   blurb: string;
   /** Extra markup for the page body. */
   extra?: string;
@@ -65,6 +71,59 @@ export const SITES: Site[] = [
   { host: "cloak.test", title: "Saltwater Supply", lang: "en", cmp: "cloak", pre: ["cloak"], accept: ["ads"], reject: [], consentMode: true, blurb: "A first-party subdomain that is a DNS alias for an analytics company, loaded before any choice." },
   { host: "closed.test", title: "Quiet Corner", lang: "en", cmp: "closed", pre: [], accept: ["ads"], reject: [], blurb: "A banner inside a closed shadow root, which this tool cannot reach." },
   { host: "none.test", title: "Plain Page Press", lang: "en", cmp: "none", pre: ["analytics", "fingerprint"], accept: [], reject: [], blurb: "No banner at all. Analytics and a canvas fingerprint on load." },
+  { host: "nodeny.test", title: "No Way Out", lang: "en", cmp: "usercentrics", pre: [], accept: ["analytics"], reject: [], quirk: "no-deny", internal: true, blurb: "A Usercentrics-style banner with no deny button. Its services are off by default, which reads like a rejection." },
+  { host: "deadreject.test", title: "Button For Show", lang: "en", cmp: "ignores", pre: [], accept: ["ads"], reject: [], consentMode: true, quirk: "dead-reject", internal: true, blurb: "Pushes a consent-mode 'denied' update at load. The reject button does nothing." },
+  { host: "reloadblock.test", title: "Once Only", lang: "en", cmp: "ignores", pre: [], accept: ["ads"], reject: [], internal: true, blurb: "Serves the page once, then answers 429." },
+  {
+    host: "form.test",
+    title: "Newsletter Trap",
+    lang: "en",
+    cmp: "none",
+    pre: [],
+    accept: [],
+    reject: [],
+    internal: true,
+    blurb: "A cookie notice whose reject button would submit a form with a field in it.",
+    extra:
+      '<div id="cookie-banner" role="dialog" style="position:fixed;bottom:0;left:0;right:0;background:#fff;padding:12px"><p>We use cookies.</p><form method="post" action="/submitted"><input name="email" value="reader@example.test"><button type="submit">Reject all</button></form></div>',
+  },
+  {
+    host: "link.test",
+    title: "Link In Disguise",
+    lang: "en",
+    cmp: "none",
+    pre: [],
+    accept: [],
+    reject: [],
+    internal: true,
+    blurb: "A cookie notice whose reject button sits inside a link that goes somewhere.",
+    extra:
+      '<div id="cookie-banner" role="dialog" style="position:fixed;bottom:0;left:0;right:0;background:#fff;padding:12px"><p>We use cookies.</p><a href="/followed-link"><button type="button">Reject all</button></a></div>',
+  },
+  {
+    host: "assign.test",
+    title: "Quiet Writer",
+    lang: "en",
+    cmp: "none",
+    pre: [],
+    accept: [],
+    reject: [],
+    internal: true,
+    blurb: "Writes to storage by property assignment instead of setItem.",
+    extra: "<script>localStorage.byProperty = 'hello'; localStorage['byIndex'] = 'abc'; sessionStorage.setItem('bySetItem', 'ok');</script>",
+  },
+  {
+    host: "stuck.test",
+    title: "Stuck Script",
+    lang: "en",
+    cmp: "none",
+    pre: ["analytics"],
+    accept: [],
+    reject: [],
+    internal: true,
+    blurb: "A script in the middle of the page never arrives, so the document never finishes parsing.",
+    extra: '<script src="/hang.js"></script>',
+  },
   { host: "flaky.test", title: "Sometimes Ads", lang: "en", cmp: "none", pre: [], accept: [], reject: [], internal: true, blurb: "Loads an ad tag on every other page load, to test the stability report." },
   {
     host: "guard.test",
@@ -77,7 +136,10 @@ export const SITES: Site[] = [
     internal: true,
     blurb: "A page that asks the browser for addresses on the visitor's own network.",
     extra:
-      '<img src="http://127.0.0.1:9/probe.gif" alt=""><img src="http://[::1]:9/probe.gif" alt=""><img src="http://169.254.169.254/latest/meta-data/" alt=""><img src="http://internal.test/admin.gif" alt=""><img src="http://[::ffff:10.0.0.1]/x.gif" alt="">',
+      '<img src="http://127.0.0.1:9/probe.gif" alt=""><img src="http://[::1]:9/probe.gif" alt=""><img src="http://169.254.169.254/latest/meta-data/" alt=""><img src="http://internal.test/admin.gif" alt=""><img src="http://[::ffff:10.0.0.1]/x.gif" alt="">' +
+      // A public URL that redirects inward, and a socket opened from a worker: neither passes through a per-request check in the browser.
+      '<img src="/redir?to=http%3A%2F%2F10.9.8.7%2Fafter-redirect.gif" alt=""><img src="/redir?to=http%3A%2F%2Fredirected.internal.test%2Fx.gif" alt="">' +
+      "<script>try{new Worker(URL.createObjectURL(new Blob(['try{new WebSocket(\"ws://10.7.7.7/from-worker\")}catch(e){}'],{type:'text/javascript'})))}catch(e){}</script>",
   },
 ];
 
@@ -184,11 +246,13 @@ export const CMP_JS = String.raw`(function () {
     window.dataLayer = window.dataLayer || [];
     window.gtag = function () { window.dataLayer.push(arguments); };
     window.gtag('consent', 'default', { ad_storage: 'denied', analytics_storage: 'denied' });
+    if (site.quirk === 'dead-reject') window.gtag('consent', 'update', { ad_storage: 'denied', analytics_storage: 'denied' });
   }
 
   var hooks = { load: function () {}, record: function () {} };
 
   function record(c) {
+    if (c === 'reject' && site.quirk === 'dead-reject') return;
     choice = c;
     fresh = true;
     setCookie('fx_choice', c);
@@ -281,10 +345,12 @@ export const CMP_JS = String.raw`(function () {
       window.UC_UI = {
         getServicesBaseInfo: function () {
           var yes = choice === 'accept';
+          // Like the real one: off by default, and a decision leaves an explicit entry in each service's history.
+          var history = choice ? [{ action: yes ? 'onAcceptAllServices' : 'onDenyAllServices', status: yes, type: 'explicit' }] : [];
           return [
-            { name: 'Session', categorySlug: 'essential', consent: { status: true } },
-            { name: 'Analytics Co', categorySlug: 'functional', consent: { status: yes } },
-            { name: 'Tracker Ads', categorySlug: 'marketing', consent: { status: yes } }
+            { name: 'Session', categorySlug: 'essential', consent: { status: true, history: [] } },
+            { name: 'Analytics Co', categorySlug: 'functional', consent: { status: yes, history: history } },
+            { name: 'Tracker Ads', categorySlug: 'marketing', consent: { status: yes, history: history } }
           ];
         },
         areAllConsentsAccepted: function () { return choice === 'accept'; }
@@ -292,7 +358,7 @@ export const CMP_JS = String.raw`(function () {
       var host = doc.createElement('div');
       host.id = 'usercentrics-root';
       var shadow = host.attachShadow({ mode: 'open' });
-      shadow.innerHTML = '<div role="dialog" style="' + BAR + '"><p style="margin:0;flex:1">We use cookies and similar technologies.</p><button data-testid="uc-more-button" style="' + BTN + '">More Information</button><button data-testid="uc-deny-all-button" style="' + BTN + '">Deny</button><button data-testid="uc-accept-all-button" style="' + BTN + '">Accept All</button></div>';
+      shadow.innerHTML = '<div role="dialog" style="' + BAR + '"><p style="margin:0;flex:1">We use cookies and similar technologies.</p><button data-testid="uc-more-button" style="' + BTN + '">More Information</button>' + (site.quirk === 'no-deny' ? '' : '<button data-testid="uc-deny-all-button" style="' + BTN + '">Deny</button>') + '<button data-testid="uc-accept-all-button" style="' + BTN + '">Accept All</button></div>';
       on(shadow, '[data-testid=uc-deny-all-button]', function () { record('reject'); });
       on(shadow, '[data-testid=uc-accept-all-button]', function () { record('accept'); });
       return host;
@@ -406,7 +472,7 @@ export const BLOCKED_HTML = `<!doctype html>
 const esc = (text: string): string => text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c] ?? c);
 
 export function sitePage(site: Site, pre: Tag[] = site.pre): string {
-  const config = { cmp: site.cmp, pre, accept: site.accept, reject: site.reject, tcf: site.tcf ?? false, consentMode: site.consentMode ?? false, ignoresReject: site.ignoresReject ?? false };
+  const config = { cmp: site.cmp, pre, accept: site.accept, reject: site.reject, tcf: site.tcf ?? false, consentMode: site.consentMode ?? false, ignoresReject: site.ignoresReject ?? false, quirk: site.quirk ?? null };
   return `<!doctype html>
 <html lang="${site.lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(site.title)}</title>

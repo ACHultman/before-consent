@@ -277,9 +277,15 @@ export function compare(run: RunResult, from: Phase, to: Phase): PhaseComparison
     cookiesInBoth: both(cookies(a), cookies(b)),
     cookiesOnlyInFrom: only(cookies(a), cookies(b)),
   };
-  const status = (to === "before" ? null : b.consent?.status) ?? (from === "before" ? null : a.consent?.status);
-  if (status && status !== "verified") {
-    result.why = `The consent choice in this comparison was not verified (${status}). Read the differences as "after a click", not "after a recorded choice".`;
+  // Either side of the comparison can be a choice. If any of them was not verified, say so.
+  const unverified = [from === "before" ? null : a.consent?.status, to === "before" ? null : b.consent?.status].filter(
+    (status): status is NonNullable<typeof status> => status != null && status !== "verified",
+  );
+  if (unverified.length > 0) {
+    result.why = `The consent choice in this comparison was not verified (${unverified.join(", ")}). Read the differences as "after a click", not "after a recorded choice".`;
+  }
+  if (a.blocked ?? b.blocked) {
+    result.why = `${result.why ? `${result.why} ` : ""}One of the phases was cut short by a block, so it is incomplete.`;
   }
   return result;
 }

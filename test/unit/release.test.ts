@@ -84,7 +84,7 @@ describe("the documents", () => {
     }
   });
 
-  it("count the languages and fixtures the code has", () => {
+  it("count the languages the code has", () => {
     expect(LANGUAGES).toHaveLength(12);
     expect(read("README.md")).toContain("twelve languages");
   });

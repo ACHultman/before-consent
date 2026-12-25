@@ -18,9 +18,19 @@ export type PageEvent =
 
 export function instrument(bindingName: string): void {
   const w = window as unknown as Record<string, unknown>;
+  // Take the binding now and remove the global, so the page cannot find it to flood it or replace it.
+  let held: unknown = w[bindingName];
+  if (typeof held === "function") {
+    try {
+      Reflect.deleteProperty(w, bindingName);
+    } catch {
+      // Not configurable in this engine. It stays, under its random name.
+    }
+  }
   const send = (event: PageEvent): void => {
     try {
-      const binding = w[bindingName];
+      held ??= w[bindingName];
+      const binding = held;
       if (typeof binding === "function") void (binding as (e: PageEvent) => Promise<void>)(event);
     } catch {
       // The recorder has gone away. Nothing to do.

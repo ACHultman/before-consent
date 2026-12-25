@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { SITES, type Site, type Tag } from "../fixtures/pages.ts";
 import { startFixtures, type Fixtures } from "../fixtures/server.ts";
+import { checkBudget } from "../../src/budget.js";
 import { BROWSERS, auditFixture, scratch, shape, writeTrackerList } from "../helpers.js";
 import type { BrowserName, ChoiceStatus, CmpId, Report } from "../../src/types.js";
 
@@ -305,35 +306,102 @@ describe.runIf(BROWSERS.includes("chromium"))("when the tool is stopped or stops
     expect(report.runs[0]?.phases.before).toMatchObject({ ran: false, blocked: { status: 404 } });
   });
 
+  it("carries on, with a note, when the server answered but the document never finishes parsing", async () => {
+    const report = await auditFixture(fx, trackers, "stuck.test", { navigationTimeoutMs: 2500 });
+    const phase = report.runs[0]?.phases.before;
+    expect(phase).toMatchObject({ ran: true, blocked: null, mainStatus: 200 });
+    expect(phase?.notes.join(" ")).toMatch(/had not finished parsing after 3 seconds/);
+    // What loaded before the stuck script is reported. The tags after it never ran, and are not invented.
+    expect(shape(report, "before")).toMatchObject({ thirdPartyHosts: ["cdn-static.test"], trackerHosts: [] });
+  });
+
+  it("stops when the reload after rejecting is blocked: no second profile, no second run", async () => {
+    const start = fx.pageLoads("reloadblock.test");
+    const report = await auditFixture(fx, trackers, "reloadblock.test", { runs: 3 });
+    // The first load and the blocked reload. Nothing after that.
+    expect(fx.pageLoads("reloadblock.test") - start).toBe(2);
+    expect(report.runs).toHaveLength(1);
+    const { reject, accept } = report.runs[0]?.phases ?? {};
+    expect(reject).toMatchObject({ ran: true, blocked: { status: 429 }, consent: { status: "unverified" } });
+    expect(reject?.notes.join(" ")).toMatch(/this phase is incomplete/);
+    expect(accept).toMatchObject({ ran: false, consent: { status: "skipped" } });
+    // A budget cannot pass on a phase that was cut short.
+    expect(checkBudget(report, { afterReject: { maxTrackerRequests: 0 } }).verdict).toBe("inconclusive");
+  });
+
+  it("does not submit a form or follow a link to press reject", async () => {
+    for (const [host, path] of [["form.test", "/submitted"], ["link.test", "/followed-link"]] as const) {
+      const start = fx.hits.length;
+      const report = await auditFixture(fx, trackers, host);
+      expect(report.runs[0]?.phases.reject.consent?.status, host).toBe("no-banner");
+      expect(fx.hits.slice(start).filter((hit) => hit.path === path || hit.method === "POST"), host).toEqual([]);
+      expect(fx.pageLoads(host)).toBeGreaterThan(0);
+    }
+  });
+
+  it("does not call a platform's default state a rejection when there was nothing to click", async () => {
+    const report = await auditFixture(fx, trackers, "nodeny.test", { skipAccept: true });
+    const consent = report.runs[0]?.phases.reject.consent;
+    expect(consent?.status).not.toBe("verified");
+    expect(["failed", "not-found"]).toContain(consent?.status);
+    expect(consent?.evidence.join(" ")).toMatch(/no explicit decision on record/);
+    expect(checkBudget(report, { requireRejectVerified: true }).verdict).toBe("inconclusive");
+  });
+
+  it("does not call a state that was there before the click the result of the click", async () => {
+    const report = await auditFixture(fx, trackers, "deadreject.test", { skipAccept: true });
+    const consent = report.runs[0]?.phases.reject.consent;
+    expect(consent?.status).toBe("failed");
+    expect(consent?.evidence).toEqual([
+      "Google consent mode update in dataLayer: ad_storage denied, analytics_storage denied.",
+      "The consent state read after the click is the same as before it, so it is not evidence that the click did anything.",
+      "The flow did not finish or the notice did not close, so nothing is taken as the result of a choice.",
+    ]);
+  });
+
+  it("finds storage written by assignment, which never calls setItem", async () => {
+    const report = await auditFixture(fx, trackers, "assign.test");
+    const storage = report.runs[0]?.phases.before.storage ?? [];
+    expect(storage.map((s) => [s.kind, s.key, s.valueLength, s.script]).sort()).toEqual([
+      ["localStorage", "byIndex", 3, ""],
+      ["localStorage", "byProperty", 5, ""],
+      ["sessionStorage", "bySetItem", 2, "http://assign.test/"],
+    ]);
+  });
+
   it("does not find the banner in a closed shadow root, and says only the before phase is reported", async () => {
     const report = await auditFixture(fx, trackers, "closed.test");
     expect(report.findings.find((f) => f.phase === "reject" && f.kind === "consent")?.interpretation).toMatch(/Only the before phase is reported/);
     expect(report.comparison[0]?.comparable).toBe(false);
   });
 
-  it("refuses requests from the page to private addresses, and stops when a response comes from one", async () => {
-    // A resolver that says every fixture name is public except one, so the name check runs for real.
-    // The proxy is on loopback, so the first response also trips the check on where a request went.
+  it("refuses every connection to a private address: direct, after a redirect, and from a worker", async () => {
+    // A resolver that says the fixture names are public except the internal ones, so the name check runs for real.
+    // The browser reaches the fixtures through the tool's own guard proxy, as it reaches the internet in normal use.
     const lookup = {
-      addresses: (host: string) => Promise.resolve(host === "internal.test" ? ["10.0.0.5"] : ["93.184.216.34"]),
+      addresses: (host: string) => Promise.resolve(host.endsWith("internal.test") ? ["10.0.0.5"] : ["93.184.216.34"]),
       cnames: () => Promise.resolve([]),
     };
     const before = fx.hits.length;
     const report = await auditFixture(fx, trackers, "guard.test", { allowPrivate: false, lookup, hostDelayMs: 0 });
     const phase = report.runs[0]?.phases.before;
-    expect(phase?.blocked?.reason).toMatch(/came from a private address/);
-    expect(phase?.requests).toEqual([]);
+    expect(phase).toMatchObject({ ran: true, blocked: null, mainStatus: 200 });
     expect(phase?.refused.map((r) => `${r.host} ${r.reason}`).sort()).toEqual([
+      "10.7.7.7 a private, loopback or link-local address",
+      "10.9.8.7 a private, loopback or link-local address",
       "127.0.0.1 a private, loopback or link-local address",
       "169.254.169.254 a private, loopback or link-local address",
       "[::1] a private, loopback or link-local address",
       "[::ffff:a00:1] a private, loopback or link-local address",
       "internal.test the hostname resolves to a private, loopback or link-local address",
+      "redirected.internal.test the hostname resolves to a private, loopback or link-local address",
     ]);
-    const reached = fx.hits.slice(before).map((hit) => hit.host);
-    expect(reached).not.toContain("internal.test");
-    expect(reached).not.toContain("127.0.0.1");
-    expect(reached).not.toContain("169.254.169.254");
+    expect(phase?.notes.join(" ")).toMatch(/requests from the page to private or local addresses were refused/);
+    // Nothing reached the fixture server for those hosts: the refusal happened before any connection.
+    const reached = new Set(fx.hits.slice(before).map((hit) => hit.host));
+    for (const host of ["internal.test", "redirected.internal.test", "127.0.0.1", "169.254.169.254", "10.9.8.7", "10.7.7.7"]) expect(reached.has(host), host).toBe(false);
+    // The redirecting URLs themselves were public and were fetched.
+    expect(fx.hits.slice(before).filter((hit) => hit.path.startsWith("/redir")).length).toBe(2);
   });
 
   it("refuses to start on a private address without the flag", async () => {

@@ -201,3 +201,49 @@ describe("things that are not TC strings", () => {
     expect(decodeTcString(`${TC.accept}==`).purposesConsent).toHaveLength(11);
   });
 });
+
+describe("a string built to be expensive", () => {
+  it("cannot expand overlapping ranges past the id space", () => {
+    // 200 copies of the range 1..65535 in about a thousand characters. Expanded naively that is 13 million ids.
+    let bits = "";
+    const put = (value: number, width: number): void => {
+      bits += value.toString(2).padStart(width, "0");
+    };
+    put(2, 6); // version
+    put(0, 36); // created
+    put(0, 36); // updated
+    put(1, 12); // cmpId
+    put(1, 12); // cmpVersion
+    put(0, 6); // consentScreen
+    put(4 * 64 + 13, 12); // "EN"
+    put(1, 12); // vendorListVersion
+    put(4, 6); // tcfPolicyVersion
+    put(1, 1); // isServiceSpecific
+    put(0, 1); // useNonStandardTexts
+    put(0, 12); // specialFeatureOptIns
+    put(0, 24); // purposesConsent
+    put(0, 24); // purposesLegitimateInterest
+    put(0, 1); // purposeOneTreatment
+    put(4 * 64 + 13, 12); // publisherCountryCode
+    put(65535, 16); // maxVendorId
+    put(1, 1); // range encoding
+    put(200, 12); // entries
+    for (let i = 0; i < 200; i++) {
+      put(1, 1);
+      put(1, 16);
+      put(65535, 16);
+    }
+    put(0, 16); // vendor legitimate interest: max id 0
+    put(0, 1);
+    put(0, 12); // no publisher restrictions
+    bits = bits.padEnd(Math.ceil(bits.length / 6) * 6, "0");
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const text = (bits.match(/.{6}/g) ?? []).map((six) => alphabet[parseInt(six, 2)]).join("");
+    const before = process.memoryUsage().heapUsed;
+    const tc = decodeTcString(text);
+    expect(tc.vendorConsents).toHaveLength(65535);
+    expect(tc.vendorConsents[0]).toBe(1);
+    expect(tc.vendorConsents.at(-1)).toBe(65535);
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(60 * 1024 * 1024);
+  });
+});

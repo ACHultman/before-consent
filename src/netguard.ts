@@ -22,6 +22,7 @@ for (const [net, prefix] of [
   ["172.16.0.0", 12],
   ["192.0.0.0", 24],
   ["192.0.2.0", 24], // documentation
+  ["192.88.99.0", 24], // 6to4 relay anycast, deprecated
   ["192.168.0.0", 16],
   ["198.18.0.0", 15], // benchmarking
   ["198.51.100.0", 24],
@@ -35,6 +36,9 @@ for (const [net, prefix] of [
   ["::", 127], // unspecified and loopback
   ["64:ff9b:1::", 48], // local-use NAT64
   ["100::", 64], // discard
+  ["2001::", 23], // IETF protocol assignments, Teredo, ORCHID
+  ["3fff::", 20], // documentation
+  ["5f00::", 16], // SRv6 SIDs
   ["2001:db8::", 32], // documentation
   ["fc00::", 7], // unique local
   ["fe80::", 10], // link-local
@@ -48,6 +52,7 @@ for (const [net, prefix] of [
 const EMBEDDED_V4 = new BlockList();
 EMBEDDED_V4.addSubnet("::ffff:0:0", 96, "ipv6"); // IPv4-mapped
 EMBEDDED_V4.addSubnet("::", 96, "ipv6"); // IPv4-compatible, deprecated
+EMBEDDED_V4.addSubnet("::ffff:0:0:0", 96, "ipv6"); // IPv4-translated
 EMBEDDED_V4.addSubnet("64:ff9b::", 96, "ipv6"); // NAT64
 EMBEDDED_V4.addSubnet("2002::", 16, "ipv6"); // 6to4, address is bits 16 to 48
 

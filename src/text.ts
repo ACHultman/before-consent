@@ -10,7 +10,8 @@ function phaseLines(report: Report, phase: Phase): string[] {
   const totals = report.totals[phase];
   if (!result) return [];
   const lines = [TITLE[phase]];
-  if (result.blocked) return [...lines, `  blocked: ${result.blocked.reason}`];
+  if (result.blocked && !result.ran) return [...lines, `  blocked: ${result.blocked.reason}`];
+  if (result.blocked) lines.push(`  incomplete: ${result.blocked.reason}`);
   if (result.consent) {
     lines.push(`  choice: ${result.consent.status}${result.consent.cmp ? ` (${result.consent.cmp}${result.consent.location ? `, ${result.consent.location}` : ""})` : ""}`);
     for (const line of result.consent.evidence.slice(0, 3)) lines.push(`    ${line}`);

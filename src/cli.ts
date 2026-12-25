@@ -165,6 +165,7 @@ async function runAudit(argv: string[]): Promise<number> {
     else writeFileSync(values.json ?? `${base}.json`, `${JSON.stringify(report, null, 2)}\n`);
     say(`${summarise(report)}\n\nHTML report: ${htmlPath}${jsonToStdout ? "" : `\nJSON report: ${values.json ?? `${base}.json`}`}`);
   } else {
+    if (jsonToStdout) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     say(summarise(report));
   }
 

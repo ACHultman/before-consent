@@ -86,7 +86,7 @@ function summaryCard(report: Report, phase: Phase): string {
   const result = report.runs[0]?.phases[phase];
   const consent = result?.consent;
   const head = `<h3>${esc(PHASE_TITLE[phase])}</h3>`;
-  if (result?.blocked) {
+  if (result?.blocked && !result.ran) {
     return `<div class="card">${head}<p><span class="badge b-bad">blocked</span></p><p class="note">${esc(result.blocked.reason)}</p></div>`;
   }
   if (!totals.ran) {
@@ -94,6 +94,7 @@ function summaryCard(report: Report, phase: Phase): string {
   }
   return `<div class="card">${head}
 ${consent ? `<p>Choice: ${statusBadge(consent.status)}${consent.cmp ? ` <span class="note">via ${esc(consent.cmp)}</span>` : ""}</p>` : `<p class="note">Nothing clicked, nothing scrolled.</p>`}
+${result?.blocked ? `<p><span class="badge b-warn">incomplete</span> <span class="note">${esc(result.blocked.reason)}</span></p>` : ""}
 <div class="big">${totals.trackerHosts.length}</div><div class="note">tracker ${totals.trackerHosts.length === 1 ? "host" : "hosts"} contacted</div>
 ${stat("Requests", totals.requests)}
 ${stat("Third-party requests", totals.thirdPartyRequests)}

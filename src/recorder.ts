@@ -2,11 +2,12 @@ import { randomBytes } from "node:crypto";
 
 import type { BrowserContext, CDPSession, Frame, Page, Request, Response } from "playwright";
 
-import type { Classifier } from "./classify.js";
+import { registrableDomain, type Classifier } from "./classify.js";
 import { instrument, type PageEvent } from "./inject.js";
 import { checkUrl, isPrivateAddress, type GuardOptions } from "./netguard.js";
 import { clean, redactUrl } from "./redact.js";
 import type { CookieRecord, FingerprintRecord, Phase, RequestRecord, StorageRecord } from "./types.js";
+import { within } from "./within.js";
 
 /**
  * Attaches to one browser context (one clean profile) and writes down what
@@ -94,6 +95,8 @@ export class Recorder {
     private readonly guard: GuardOptions,
     private readonly raw: boolean,
     private readonly useCdp: boolean,
+    /** The guard proxy's endpoint, when there is one. A response from there went through the address check. */
+    private readonly proxy: { ip: string; port: number } | null = null,
   ) {}
 
   get wasTruncated(): boolean {
@@ -155,7 +158,8 @@ export class Recorder {
     return pending;
   }
 
-  private refuse(url: string, reason: string): void {
+  /** Note a request that was not allowed out. Also called by the guard proxy. */
+  refuse(url: string, reason: string): void {
     const host = redactUrl(url).host || "(unparseable)";
     const key = `${host}\n${reason}`;
     const entry = this.refused.get(key) ?? { host, reason, count: 0 };
@@ -261,7 +265,13 @@ export class Recorder {
       void response
         .serverAddr()
         .then((addr) => {
-          if (addr && isPrivateAddress(addr.ipAddress)) this.rebound ??= redactUrl(response.url()).host;
+          if (!addr || !isPrivateAddress(addr.ipAddress)) return;
+          if (addr.ipAddress === this.proxy?.ip && addr.port === this.proxy.port) return;
+          if (this.rebound === null) {
+            this.rebound = redactUrl(response.url()).host;
+            // Cut the network at once, so nothing the page read can be sent anywhere.
+            void this.context.setOffline(true).catch(() => undefined);
+          }
         })
         .catch(() => undefined);
     }
@@ -315,6 +325,8 @@ export class Recorder {
         t: Date.now() - this.phaseStart,
       });
     } else if (e.k === "cookie") {
+      // Only a frame on the site itself can write the site's cookies. A same-named cookie written in someone else's iframe is not this one.
+      if (registrableDomain(hostOf(origin)) !== this.classifier.site) return;
       const name = str(e.name, 200);
       if (!name || this.cookieWrites.size >= MAX_EVENTS) return;
       const writers = this.cookieWrites.get(name) ?? new Map<string, string>();
@@ -341,12 +353,84 @@ export class Recorder {
   start(phase: Phase | "discard"): void {
     this.phase = phase;
     this.phaseStart = Date.now();
+    // Initiators are matched to requests by URL, so ones left over from an earlier stretch would attach to the wrong request.
+    this.initiators.clear();
+  }
+
+  /** What is in localStorage and sessionStorage right now, in every frame that will say. */
+  private async storageSnapshot(): Promise<{ kind: "localStorage" | "sessionStorage"; origin: string; key: string; len: number }[]> {
+    const found: { kind: "localStorage" | "sessionStorage"; origin: string; key: string; len: number }[] = [];
+    for (const page of this.context.pages()) {
+      for (const frame of page.frames()) {
+        let origin: string;
+        try {
+          origin = new URL(frame.url()).origin;
+        } catch {
+          continue;
+        }
+        if (!origin.startsWith("http")) continue;
+        const items = await Promise.race([
+          frame.evaluate(() => {
+            const out: [string, string, number][] = [];
+            for (const kind of ["localStorage", "sessionStorage"] as const) {
+              try {
+                const store = window[kind];
+                for (let i = 0; i < store.length && out.length < 400; i++) {
+                  const key = store.key(i);
+                  if (key !== null) out.push([kind, key.slice(0, 400), (store.getItem(key) ?? "").length]);
+                }
+              } catch {
+                // Storage is denied in this frame.
+              }
+            }
+            return out;
+          }),
+          new Promise<[string, string, number][]>((resolve) => setTimeout(() => {
+            resolve([]);
+          }, 1500)),
+        ]).catch(() => [] as [string, string, number][]);
+        for (const [kind, key, len] of items) {
+          if (kind === "localStorage" || kind === "sessionStorage") found.push({ kind, origin, key: clean(key, 200), len: Number.isFinite(len) ? len : 0 });
+        }
+      }
+    }
+    return found;
+  }
+
+  private knownStorage = new Set<string>();
+
+  /** Take what is in storage now as already seen. Called before a phase that must not count what came before it. */
+  async baseline(): Promise<void> {
+    for (const item of await this.storageSnapshot()) this.knownStorage.add(`${item.kind}\n${item.origin}\n${item.key}`);
   }
 
   /** Finish the phase: wait for pending lookups, attach initiators, snapshot the cookie jar. */
   async capture(phase: Phase): Promise<PhaseCapture> {
+    // Writes made by assignment (localStorage.x = 1) never call setItem. Find them by looking at what is there.
+    for (const item of await this.storageSnapshot()) {
+      const id = `${item.kind}\n${item.origin}\n${item.key}`;
+      if (this.knownStorage.has(id)) continue;
+      this.knownStorage.add(id);
+      if (this.storage.some((s) => s.kind === item.kind && s.origin === item.origin && s.key === item.key)) continue;
+      if (this.storage.length >= MAX_EVENTS) break;
+      this.storage.push({
+        id: `${this.prefix}-s${++this.seq.s}`,
+        phase,
+        kind: item.kind,
+        origin: item.origin,
+        key: item.key,
+        valueLength: Math.min(Math.max(0, Math.floor(item.len)), 10_000_000),
+        // Found in storage at the end of the phase, not seen being written, so there is no script to name.
+        script: "",
+        party: "first",
+        tracker: false,
+        t: Date.now() - this.phaseStart,
+      });
+    }
+
     const drafts = this.drafts.filter((draft) => draft.record.phase === phase);
-    await Promise.allSettled(drafts.flatMap((draft) => draft.work));
+    // Headers of a response that never finishes arriving are not worth the run.
+    await within(Promise.allSettled(drafts.flatMap((draft) => draft.work)), 5000, []);
     for (const draft of drafts) {
       const initiator = this.initiators.get(draft.rawUrl)?.shift();
       if (initiator) {
@@ -368,7 +452,7 @@ export class Recorder {
 
     const cookies: CookieRecord[] = [];
     const now = Date.now() / 1000;
-    for (const cookie of await this.context.cookies().catch(() => [])) {
+    for (const cookie of await within(this.context.cookies(), 5000, [])) {
       const domain = cookie.domain.replace(/^\./, "").toLowerCase();
       const c = await this.classifier.classify(domain);
       const name = clean(cookie.name, 200);

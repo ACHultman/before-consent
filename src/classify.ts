@@ -97,7 +97,7 @@ export class Classifier {
   private readonly cache = new Map<string, Promise<Classification>>();
 
   constructor(
-    siteHost: string,
+    private readonly siteHost: string,
     private readonly list: TrackerList,
     private readonly cnameTargets: CnameTargets,
     private readonly lookup: Lookup | null,
@@ -189,6 +189,8 @@ export class Classifier {
   private async resolve(host: string): Promise<Classification> {
     const result = this.byName(host);
     if (result.party !== "first" || !this.lookup || isIP(host) !== 0) return result;
+    // The audited page's own host is the site, whoever hosts it. A shop on a hosted platform is not a cloaked tracker.
+    if (host === this.siteHost.toLowerCase() || host === this.siteDomain) return result;
     let chain: string[];
     try {
       chain = await this.lookup.cnames(host);

@@ -30,7 +30,7 @@ So a run is three page loads: `src/audit.ts`, `runOnce`.
 
 **Cookies.** The whole jar, at the end of each phase. For each cookie: name, domain, path, lifetime, flags, the length of the value, which responses set it by header, and which scripts wrote it through `document.cookie`.
 
-**Storage.** Calls to `localStorage.setItem`, `sessionStorage.setItem` and `indexedDB.open`: the key or database name, the length of the value, and the script on the stack.
+**Storage.** Calls to `localStorage.setItem`, `sessionStorage.setItem` and `indexedDB.open`: the key or database name, the length of the value, and the script on the stack. At the end of each phase the tool also lists what is in local and session storage, and reports any key it did not see being written, with no script named. That catches writes by assignment (`localStorage.x = 1`).
 
 **Fingerprinting-related API calls.** A script injected before the page's own (`src/inject.ts`) wraps a fixed set of APIs and counts calls per script: canvas read-back, `measureText`, WebGL debug renderer info, `OfflineAudioContext`, WebRTC data channels, a handful of `navigator` and `screen` properties, battery status, media device enumeration.
 
@@ -48,7 +48,7 @@ A report is meant to be passed around, and URLs carry identifiers. By default (`
 
 `--raw` turns this off. The MCP server has no such switch.
 
-Redaction happens when the record is made. The values are not in memory to leak later.
+Redaction happens when the record is made, so a report never holds the values. The process does hold raw URLs in memory while it runs.
 
 ## First party, third party, tracker
 
@@ -92,7 +92,8 @@ What it cannot reach: a closed shadow root, a notice drawn on a canvas, a label 
 
 Each signal that is present votes. Then:
 
-- all present signals match: **verified**
+- all present signals match, the flow finished and the notice closed, and the state is not the one that was already there before the click: **verified**
+- signals match but the notice is still open, or nothing changed: **clicked, not verified** or **click had no effect**. A platform whose defaults read like a rejection has not recorded one.
 - any one does not: **contradicted**. A page that says "denied" in one place and "granted" in another has not recorded a rejection.
 - none present, notice closed: **clicked, not verified**
 - none present, notice still open: **click had no effect**
@@ -135,13 +136,13 @@ The report also records the browser and its version, the User-Agent, locale, tim
 | --- | --- |
 | Only `http:` and `https:` | `assertAuditable` in `src/netguard.ts` |
 | No private, loopback, link-local, CGNAT, multicast or documentation ranges, IPv4 or IPv6, including IPv4 embedded in IPv6 | `isPrivateAddress`, `checkUrl` |
-| The same check on every request the page makes, and on WebSockets | the route handlers in `src/recorder.ts` |
+| The same check on every connection the browser makes: subresources, redirects, workers, WebSockets | `src/guardproxy.ts`, a proxy that resolves, checks and pins each address. The route handlers in `src/recorder.ts` refuse what they can see earlier. |
 | A hostname with any private address among its records is refused | `checkUrl` |
-| If a response still arrives from a private address, the run stops and its data is dropped | `onResponse` in `src/recorder.ts`, `load` in `src/audit.ts` |
+| If a response still arrives from a private address, the network is cut, the run stops and the phase's data is dropped | `onResponse` in `src/recorder.ts`, `tainted` in `src/audit.ts` |
 | Three page loads per run, five runs at most | `runOnce`, `MAX_RUNS` |
-| Two seconds at least between loads on a public host | `pace`, `MIN_PUBLIC_DELAY_MS` |
-| Blocked means stop: no retry, no second profile, no further runs | `detectBlock`, `runOnce`, the loop in `audit` |
-| Click nothing but a consent control | `pick` in `src/consent.ts` |
+| Two seconds at least between loads on a public site, counted per registrable domain, whatever flags are passed | `pace`, `MIN_PUBLIC_DELAY_MS` |
+| Blocked means stop, in any phase: no retry, no second profile, no further runs | `detectBlock`, `runOnce`, the loop in `audit` |
+| Click nothing but a consent control: no links that go somewhere, no forms that post or have fields | `harmless` inside `pick` in `src/consent.ts` |
 | No permissions granted, dialogs dismissed, downloads refused | `open` in `src/audit.ts` |
 | The MCP server never allows private addresses or raw values | the `audit_page` handler in `src/server.ts` |
 
@@ -155,6 +156,8 @@ The tool reports blocked, and stops, when:
 - the page that loads contains a known challenge widget (Cloudflare, DataDome, PerimeterX, Akamai, GeeTest)
 - the page has the title of a challenge page and almost no text
 - the page is a CAPTCHA and little else
-- navigation fails or times out
+- the connection fails, or the server does not answer within 45 seconds
+
+A page that answers and then stalls while it is being parsed is not blocked. The tool carries on with what loaded and says so in a note.
 
 It does not change its User-Agent, patch `navigator.webdriver`, solve anything, or try again. From outside, a bot check, a rate limit and a regional block look the same, and the report says so.

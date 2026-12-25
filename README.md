@@ -19,10 +19,10 @@ That is a real report, from one of the fixture sites the tests use: a made-up sh
 ## Limits, first
 
 - **One vantage point.** It runs on your machine, from your network. A site can show a different banner, or none, to a visitor somewhere else. It uses no proxies.
-- **An automated browser.** Some sites block it. Then the report says "blocked" and stops. It does not try to get past bot checks.
+- **An automated browser.** Many large sites block it. Then the report says "blocked" and stops. It does not try to get past bot checks.
 - **Only the browser's side.** Tracking done server to server is invisible from here.
 - **"Verified" is narrow.** It means a consent state was read back and it matched the click. It does not mean every vendor honoured it.
-- **Banners it cannot operate.** If it cannot find or work the notice, it says so and reports the before phase only. On ten real sites it handled six of the eight banners it met. [Field notes](docs/field-notes.md).
+- **Banners it cannot operate.** If it cannot find or work the notice, it says so and reports the before phase only. On real sites that happens a lot. [Field notes](docs/field-notes.md) has the counts.
 - **Lists and heuristics.** "Tracker" is a lookup in a published list. Fingerprinting detection is a heuristic over API calls.
 - **No legal conclusions.** It says what a browser did. It never says a site broke a law.
 
@@ -72,11 +72,13 @@ Every finding has two parts. **Observed** is what the browser did, with links to
 
 It follows two-step flows ("manage options", then "reject all", then "save"), looks inside open shadow roots, and looks inside iframes.
 
-The outcome is one of: **verified**, **contradicted** (a state was read back and it does not match the click), **clicked, not verified**, **no control found**, **click had no effect**, or **no notice found**. Only the first is reported as a rejection.
+The outcome is one of: **verified**, **contradicted** (a state was read back and it does not match the click), **clicked, not verified**, **no control found**, **click had no effect**, or **no notice found**. The report still has a column called "After rejecting" for the middle ones, with the outcome printed next to it. Only "verified" means a rejection was recorded.
+
+Verified takes three things: the flow finished and the notice closed, the state read back matches, and that state was not already there before the click. Some platforms' defaults look exactly like a rejection.
 
 The TC string decoder is in [src/tcstring.ts](src/tcstring.ts), written from the IAB specification and tested against the specification's examples and against the IAB's own library.
 
-All of these work on the fixture sites, in Chromium, Firefox and WebKit. The adapters for real platforms are written from their public markup, and the real world has more variations than my fixtures. [docs/field-notes.md](docs/field-notes.md) says which ones I have seen working on real sites and which I have not.
+All of these work on the fixture sites, in Chromium, Firefox and WebKit. On real sites I have seen the last two rows work: TCF read-back, iframes, two-step flows. The six platform adapters are written from each platform's public markup and have not yet met a real deployment that loaded. [docs/field-notes.md](docs/field-notes.md) has the whole count: sixteen sites, eight blocked, one verified rejection.
 
 ## Install
 
@@ -194,12 +196,12 @@ Reports are held in memory, twenty at most, and are gone when the process exits.
 These are in the code, not only in this file. [docs/method.md](docs/method.md) says where.
 
 - One page load per phase: three per run, five runs at most.
-- At least two seconds between loads on a public host, five by default. One audit at a time in the MCP server.
+- At least two seconds between loads on a public site, five by default, whatever flags are passed. One audit at a time in the MCP server.
 - Only the URL you give. No crawling, no following links.
-- No login. No typing. No form submission. The only thing it clicks is the consent control, and it will not click a link that goes somewhere or a submit button in a form with fields.
+- No login. No typing. The only thing it clicks is the consent control. It will not click a link that goes somewhere, or anything inside one. It will not press a submit button in a form that posts, has an action, or has any field other than checkboxes and radios.
 - No getting past bot checks or CAPTCHAs. Blocked means "blocked", one request, stop.
-- Its User-Agent is the browser's own, including the word "Headless". It does not pretend to be a person. `--ua-suffix` adds your contact details.
-- No `file:`, no `javascript:`, no private or loopback addresses unless you pass `--allow-private`. Requests the page makes to private addresses are refused too.
+- Its User-Agent is the browser's own. In Chromium that includes the word "Headless". Firefox and WebKit do not mark theirs, so use `--ua-suffix` to say who you are. Nothing is done to hide that the browser is automated.
+- No `file:`, no `javascript:`, no private or loopback addresses unless you pass `--allow-private`. That holds for everything the page does as well: the browser reaches the network only through a small proxy inside the tool, which resolves each name itself, refuses private addresses, and connects to the address it checked. Redirects, workers and WebSockets go through it like everything else.
 
 ## Tracker lists
 
@@ -234,7 +236,7 @@ npm run pedant   # audit the MCP server with mcp-pedant
 npm run demo     # rebuild site/ and the README screenshot from the fixtures
 ```
 
-Every automated test runs against fixture sites served from localhost: fourteen imitation sites, one per consent platform and one per failure mode, plus a DNS stub for the CNAME case. The tests touch no real site. [CONTRIBUTING.md](CONTRIBUTING.md) has the layout, [SECURITY.md](SECURITY.md) the threat model, and [CHANGELOG.md](CHANGELOG.md) what changed.
+Every automated test runs against fixture sites served from localhost: the fourteen imitation sites in the demo, nine more that exist only to trip the tool up (a redirect to a private address, a reject button that submits a form, a reload that answers 429), and a DNS stub for the CNAME case. The tests touch no real site. [CONTRIBUTING.md](CONTRIBUTING.md) has the layout, [SECURITY.md](SECURITY.md) the threat model, and [CHANGELOG.md](CHANGELOG.md) what changed.
 
 The project layout and conventions for the MCP server come from [careful-mcp-server](https://github.com/ACHultman/careful-mcp-server).
 

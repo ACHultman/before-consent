@@ -105,15 +105,17 @@ class Bits {
   /** NumEntries, then single ids or inclusive ranges. */
   ranges(): number[] {
     const entries = this.int(12);
-    const ids: number[] = [];
+    // A set, so that overlapping ranges cannot make the result larger than the id space.
+    // Without it a short hostile string could expand to hundreds of millions of ids.
+    const ids = new Set<number>();
     for (let i = 0; i < entries; i++) {
       const isRange = this.bool();
       const start = this.int(16);
       const end = isRange ? this.int(16) : start;
       if (start === 0 || end < start || end > MAX_VENDOR_ID) throw new TcStringError("A vendor range in the string is not a range.");
-      for (let id = start; id <= end; id++) ids.push(id);
+      for (let id = start; id <= end; id++) ids.add(id);
     }
-    return ids;
+    return [...ids].sort((a, b) => a - b);
   }
 
   /** MaxVendorId, then either a bitfield or ranges. Used for both vendor sections and the optional segments. */

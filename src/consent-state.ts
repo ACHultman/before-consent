@@ -3,6 +3,7 @@ import type { BrowserContext, Page } from "playwright";
 import { excerpt } from "./redact.js";
 import { TcStringError, decodeTcString, describeChoice, type TcString } from "./tcstring.js";
 import type { CmpId, TcSummary } from "./types.js";
+import { within } from "./within.js";
 
 /**
  * Reading consent state back, and deciding whether it matches the choice
@@ -20,21 +21,23 @@ interface RawState {
   onetrustGroups?: unknown;
   cookiebot?: { hasResponse?: unknown; declined?: unknown; marketing?: unknown; statistics?: unknown; preferences?: unknown } | null;
   didomi?: { enabled?: unknown; disabled?: unknown; vendorsEnabled?: unknown } | null;
-  usercentrics?: { total?: unknown; optional?: unknown; optionalOn?: unknown } | null;
-  consentMode?: { ad?: unknown; analytics?: unknown } | null;
+  usercentrics?: { total?: unknown; optional?: unknown; optionalOn?: unknown; interacted?: unknown } | null;
+  consentMode?: { ad?: unknown; analytics?: unknown; updates?: unknown } | null;
   markers?: Record<string, unknown>;
 }
 
 export interface ConsentState {
   tcfApi: boolean;
-  tc: { decoded: TcString; raw: string; eventStatus: string } | null;
+  tc: { decoded: TcString; raw: string; eventStatus: string; gdprApplies: boolean } | null;
   tcError: string | null;
   onetrust: { on: string[]; off: string[]; closed: boolean } | null;
   cookiebot: { hasResponse: boolean; declined: boolean; marketing: boolean; statistics: boolean; preferences: boolean } | null;
   didomi: { enabled: number; disabled: number; vendorsEnabled: number } | null;
-  usercentrics: { total: number; optional: number; optionalOn: number } | null;
+  /** `interacted`: the platform has a visitor's explicit decision on record. Its defaults look like a rejection, so this is what tells them apart. */
+  usercentrics: { total: number; optional: number; optionalOn: number; interacted: boolean } | null;
   trustarc: { levels: number[] } | null;
-  consentMode: { ad: string; analytics: string } | null;
+  /** `updates`: how many consent updates have been pushed. A page can push "denied" at load, before anyone chose. */
+  consentMode: { ad: string; analytics: string; updates: number } | null;
 }
 
 /** Runs in the page. Returns only primitives and small arrays. */
@@ -113,13 +116,20 @@ async function probe(): Promise<RawState> {
     out.usercentrics = safe(() => {
       const list = uc.getServicesBaseInfo;
       if (typeof list !== "function") return null;
-      const services = (list as () => unknown).call(uc) as { categorySlug?: unknown; consent?: { status?: unknown } }[];
+      const services = (list as () => unknown).call(uc) as { categorySlug?: unknown; consent?: { status?: unknown; history?: unknown } }[];
       if (!Array.isArray(services)) return null;
       const optional = services.filter((service) => service.categorySlug !== "essential");
+      // Services are off by default, which reads the same as a rejection. An explicit entry in a
+      // service's consent history, or the platform's own interaction flag, says a visitor decided.
+      const explicit = services.some(
+        (service) => Array.isArray(service.consent?.history) && (service.consent.history as { type?: unknown }[]).some((entry) => entry.type === "explicit"),
+      );
+      const flag = safe(() => window.localStorage.getItem("uc_user_interaction")) === "true";
       return {
         total: services.length,
         optional: optional.length,
         optionalOn: optional.filter((service) => service.consent?.status === true).length,
+        interacted: explicit || flag,
       };
     }) ?? null;
   }
@@ -131,7 +141,11 @@ async function probe(): Promise<RawState> {
       const e = entry as Record<number, unknown> | null;
       if (e && typeof e === "object" && e[0] === "consent" && e[1] === "update" && typeof e[2] === "object" && e[2] !== null) {
         const update = e[2] as Record<string, unknown>;
-        out.consentMode = { ad: update.ad_storage ?? out.consentMode?.ad, analytics: update.analytics_storage ?? out.consentMode?.analytics };
+        out.consentMode = {
+          ad: update.ad_storage ?? out.consentMode?.ad,
+          analytics: update.analytics_storage ?? out.consentMode?.analytics,
+          updates: (typeof out.consentMode?.updates === "number" ? out.consentMode.updates : 0) + 1,
+        };
       }
     }
   }
@@ -175,11 +189,11 @@ export function parseTrustArcPrefs(cookieValue: string): number[] | null {
 export async function readConsentState(page: Page, context: BrowserContext): Promise<ConsentState> {
   let raw: RawState = {};
   try {
-    raw = await page.mainFrame().evaluate(probe);
+    raw = await within<RawState>(page.mainFrame().evaluate(probe), 6000, {});
   } catch {
     // Navigating, or the page broke the probe. Cookies can still be read.
   }
-  const cookies = await context.cookies().catch(() => []);
+  const cookies = await within(context.cookies(), 5000, []);
   const cookie = (name: string): string | null => cookies.find((c) => c.name === name)?.value ?? null;
 
   const state: ConsentState = {
@@ -197,7 +211,8 @@ export async function readConsentState(page: Page, context: BrowserContext): Pro
   const tcString = raw.tc?.tcString;
   if (typeof tcString === "string" && tcString.length > 0) {
     try {
-      state.tc = { decoded: decodeTcString(tcString), raw: tcString, eventStatus: word(raw.tc?.eventStatus) || "unknown" };
+      // Only an explicit false counts as "does not apply": many platforms leave the field out.
+      state.tc = { decoded: decodeTcString(tcString), raw: tcString, eventStatus: word(raw.tc?.eventStatus) || "unknown", gdprApplies: raw.tc?.gdprApplies !== false };
     } catch (error) {
       state.tcError = error instanceof TcStringError ? error.message : "The TC string could not be decoded.";
     }
@@ -228,6 +243,7 @@ export async function readConsentState(page: Page, context: BrowserContext): Pro
       total: count(raw.usercentrics.total),
       optional: count(raw.usercentrics.optional),
       optionalOn: count(raw.usercentrics.optionalOn),
+      interacted: bool(raw.usercentrics.interacted),
     };
   }
   const prefs = cookie("notice_gdpr_prefs");
@@ -236,9 +252,26 @@ export async function readConsentState(page: Page, context: BrowserContext): Pro
   if (raw.consentMode) {
     const ad = word(raw.consentMode.ad);
     const analytics = word(raw.consentMode.analytics);
-    if (ad || analytics) state.consentMode = { ad, analytics };
+    if (ad || analytics) state.consentMode = { ad, analytics, updates: count(raw.consentMode.updates) };
   }
   return state;
+}
+
+/**
+ * Everything readable about the consent state, as one comparable string. A
+ * choice can only be called verified if this differs before and after the
+ * click: a state that was already there is not evidence that the click did anything.
+ */
+export function signature(state: ConsentState): string {
+  return JSON.stringify({
+    tc: state.tc ? [state.tc.raw, state.tc.eventStatus] : null,
+    onetrust: state.onetrust,
+    cookiebot: state.cookiebot,
+    didomi: state.didomi,
+    usercentrics: state.usercentrics,
+    trustarc: state.trustarc,
+    consentMode: state.consentMode,
+  });
 }
 
 export type Judgement = "match" | "mismatch" | "unknown";
@@ -283,12 +316,14 @@ export function judge(choice: "reject" | "accept", state: ConsentState, cmp: Cmp
   };
 
   if (state.tc) {
-    const { decoded, raw, eventStatus } = state.tc;
+    const { decoded, raw, eventStatus, gdprApplies } = state.tc;
     tc = summariseTc(decoded, raw, keepRaw);
     const d = describeChoice(decoded);
     const head = `TC string read from __tcfapi and decoded (CMP id ${decoded.cmpId}, event status ${eventStatus})`;
     const settled = eventStatus === "useractioncomplete" || eventStatus === "tcloaded";
-    if (!settled) {
+    if (!gdprApplies) {
+      evidence.push(`${head}: the CMP reports gdprApplies false, so the string is not taken as a record of a choice.`);
+    } else if (!settled) {
       evidence.push(`${head}: the CMP has not marked a user action as complete, so the string is not taken as the result of the click.`);
     } else if (choice === "reject") {
       vote(
@@ -340,7 +375,9 @@ export function judge(choice: "reject" | "accept", state: ConsentState, cmp: Cmp
     const u = state.usercentrics;
     const head = `UC_UI.getServicesBaseInfo(): ${u.optionalOn} of ${u.optional} non-essential services have consent`;
     if (u.optional === 0) evidence.push(`${head}. There is nothing optional to check.`);
-    else if (choice === "reject") vote(u.optionalOn === 0, `${head}.`);
+    else if (choice === "reject" && u.optionalOn === 0 && !u.interacted) {
+      evidence.push(`${head}, and the platform has no explicit decision on record. Services are off by default, so this is not taken as the result of the click.`);
+    } else if (choice === "reject") vote(u.optionalOn === 0, `${head}.`);
     else vote(u.optionalOn === u.optional, `${head}.`);
   }
 

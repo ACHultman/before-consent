@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 /**
  * Runs once before the tests: compile src/ to dist/. The stdio tests start
- * dist/index.js as a child process, and a test that quietly skips itself
+ * dist/cli.js as a child process, and a test that quietly skips itself
  * when dist/ is missing is a test that does not run in the one place it matters.
  */
 export default function build(): void {

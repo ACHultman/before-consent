@@ -70,7 +70,7 @@ export const REGULATORS: Source[] = [
     who: "Court of Justice of the EU",
     date: "7 March 2024",
     url: "https://curia.europa.eu/jcms/upload/docs/application/pdf/2024-03/cp240044en.pdf",
-    says: "A TC string contains information about an identifiable user and is therefore personal data. This is why this tool shows only an excerpt of one by default.",
+    says: "A TC string holds a user's preferences, and where it can be linked to an identifier such as an IP address it is personal data. This is why this tool shows only an excerpt of one by default.",
   },
   {
     title: "Guidelines on privacy and online behavioural advertising",

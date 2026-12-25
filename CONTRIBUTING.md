@@ -52,6 +52,8 @@ src/
   lexicon.ts        button labels by language
   classify.ts       party, tracker, CNAME cloaking
   netguard.ts       which URLs and addresses may be loaded
+  guardproxy.ts     the proxy that enforces that on every connection
+  within.ts         a deadline for anything asked of a page
   redact.ts         what is removed from URLs and values
   analyse.ts        findings, comparison, stability
   budget.ts         the budget file and its verdict

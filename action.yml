@@ -80,9 +80,11 @@ runs:
         mkdir -p "$BC_OUT"
         set -- "$BC_URL" --github --runs "$BC_RUNS" --browser "$BC_BROWSER" --html "$BC_OUT/report.html" --json "$BC_OUT/report.json"
         if [ -n "$BC_BUDGET" ]; then set -- "$@" --budget "$BC_BUDGET"; fi
-        # Word-split on purpose: args is a list of flags.
+        # Word-split on purpose: args is a list of flags. Globbing is off so a * in one stays a *.
+        set -f
         # shellcheck disable=SC2086
         set -- "$@" $BC_ARGS
+        set +f
         code=0
         node "$BC_BIN" "$@" || code=$?
         {

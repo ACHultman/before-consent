@@ -137,6 +137,10 @@ function fail(text: string): CallToolResult & { isError: true } {
 
 /** Refusals and failed runs are the caller's to read. Anything else is a bug, logged and not described. */
 function failure(error: unknown): CallToolResult & { isError: true } {
+  if (error instanceof GuardError && /hostname (resolves|did not|could not)/.test(error.message)) {
+    // One answer for every DNS outcome, so the tool cannot be used to ask which internal names exist.
+    return fail("Refusing to load this URL: the hostname does not resolve to public addresses only. The MCP server never loads private or local addresses.");
+  }
   if (error instanceof GuardError || error instanceof AuditError) return fail(error.message);
   console.error(`${SERVER_NAME}: unexpected error:`, error);
   return fail("Something went wrong inside the server. The details are in its log (stderr), not here.");

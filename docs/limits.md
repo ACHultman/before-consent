@@ -8,7 +8,7 @@ What this tool cannot see, cannot do, or can get wrong. If a report matters to y
 
 **Run-to-run variation.** Ad auctions, A/B tests, rotating tags and caches make two visits differ. `--runs` measures that and marks findings as stable or not. Stable across three runs in one minute is still not stable across a week.
 
-**Bot detection.** The browser is headless and says so in its User-Agent. Some sites block it, and the report says "blocked". Others serve it something subtly different: fewer ads, more fingerprinting, no banner. The tool cannot tell when that happens. The Markup found the same with Blacklight and measured it as "very similar, but not exactly the same" as a residential visit.
+**Bot detection.** The browser is headless, and Chromium says so in its User-Agent. Half of the large sites I tried blocked it, and the report says "blocked". Others serve it something subtly different: fewer ads, more fingerprinting, no banner. The tool cannot tell when that happens. The Markup found the same with Blacklight and measured it as "very similar, but not exactly the same" as a residential visit.
 
 **One page.** It loads the URL you give. Other pages on the site may behave differently.
 
@@ -21,6 +21,8 @@ What this tool cannot see, cannot do, or can get wrong. If a report matters to y
 **Server-side tracking is invisible.** If the site's own server forwards your visit to an ad platform, the browser makes one first-party request and nothing here looks different. This is a growing share of tracking and this tool cannot see any of it.
 
 **First-party proxies.** A tracker reached through a path on the site's own domain looks first-party. The CNAME check catches DNS aliases only.
+
+**Who wrote a cookie or a storage key is partly the page's word.** Attribution comes from the script URL on the stack when the write happened. A script can give itself another name. Storage written by assignment is found afterwards and has no script at all. A cookie's writers are tracked by name, so two cookies with one name on different subdomains share them.
 
 **Request bodies are not read.** The tool records that a POST happened and how big it was, not what was in it.
 
@@ -36,9 +38,11 @@ What this tool cannot see, cannot do, or can get wrong. If a report matters to y
 
 **Legitimate interest.** A TC string after "reject all" often keeps legitimate-interest flags. The tool reports them and does not judge them.
 
-**Signals it does not read.** The Global Privacy Platform (`__gpp`), US state privacy strings, and Global Privacy Control are not read or sent. Google's consent mode is read from `dataLayer` only.
+**Signals it does not read.** The Global Privacy Platform (`__gpp`), US state privacy strings, and Global Privacy Control are not read or sent. Google's consent mode is read from `dataLayer` only, and only `ad_storage` and `analytics_storage`.
 
 **Banners it cannot operate.** Closed shadow roots, canvas-drawn notices, image-only buttons, labels outside the lexicon, flows longer than three steps, and anything behind a pay-or-consent wall. The report says "no control found" or "no notice found", and reports the before phase alone.
+
+**It may click something a person could not.** If the browser cannot click a control because something covers it, the tool sends the click event directly. A control hidden by an ancestor's opacity or parked off screen can pass its visibility test.
 
 **It may click the wrong thing.** The fallback matches button labels inside something that looks like a consent notice. It can be fooled by a page built to fool it, and occasionally by one that was not. The report lists every click it made so you can check.
 
@@ -62,13 +66,20 @@ A script can detect that the APIs are wrapped, and behave differently. The wrapp
 
 A script that fingerprints with an API the tool does not wrap is not seen.
 
-## The address checks have a gap
+## The address checks
 
-Before any request leaves, the tool resolves the hostname and refuses private addresses. The browser then resolves the name again for itself. A hostile DNS server can answer differently the second time (DNS rebinding). The tool checks the address each response actually came from, and if one came from a private address it stops and drops what it saw. By then the request has been sent. The remaining exposure is a blind GET to something on your network, from a page you chose to audit. [SECURITY.md](../SECURITY.md) has the detail.
+The browser reaches the network through a proxy inside the tool that refuses private addresses and connects to the address it checked. That covers redirects, workers, WebSockets and DNS rebinding. What it does not cover:
+
+- WebRTC in WebKit. Chromium and Firefox are told to keep WebRTC behind the proxy. I have no such switch for Playwright's WebKit, so a page there can send UDP packets to an address it picks.
+- Networks that need a proxy to reach the internet. The tool's proxy connects directly and does not chain to yours.
+- `--allow-private`, which turns all of it off. That is what the flag is for.
+
+[SECURITY.md](../SECURITY.md) has the detail.
 
 ## What I have not verified
 
-- The six adapters work on my imitations of each platform. On real sites I have seen some of them work and not others: [field-notes.md](field-notes.md) has the count. Platforms change their markup.
+- The six platform adapters work on my imitations of each platform. None has been exercised on a real site that loaded: [field-notes.md](field-notes.md). Platforms change their markup. The Usercentrics check in particular depends on how the real platform records an explicit decision, which I have read about and not observed.
+- The response-address check behind the proxy has no test that triggers it for real.
 - The lexicon was written by one English speaker with a search engine. The labels are ones I could find in use. Some will be wrong or missing.
 - Firefox and WebKit pass a cross-section of the fixtures. The field runs were Chromium only.
 - Windows and macOS are covered by CI, not by my own use on real sites.

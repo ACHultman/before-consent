@@ -63,8 +63,16 @@ function handle(req: IncomingMessage, res: ServerResponse, hits: Hit[]): void {
     if (path === "/") {
       // flaky.test shows an ad tag on its first, third, fifth... load, like a site in an A/B test.
       const loads = hits.filter((hit) => hit.host === host && hit.path === "/").length;
+      if (host === "reloadblock.test" && loads > 1) {
+        respond(res, 429, "text/html; charset=utf-8", "<!doctype html><title>Too many requests</title><p>Slow down.</p>");
+        return;
+      }
       const page = host === "flaky.test" ? sitePage(site, loads % 2 === 1 ? ["ads"] : []) : sitePage(site);
       respond(res, 200, "text/html; charset=utf-8", page, { "set-cookie": "sid=s-3c9e1f7a2b4d6e80; Path=/; HttpOnly" });
+    } else if (path === "/redir") {
+      res.writeHead(302, { location: url.searchParams.get("to") ?? "/" }).end();
+    } else if (path === "/hang.js") {
+      // Never answered. The connection is dropped when the fixtures close.
     } else if (path === "/style.css") respond(res, 200, "text/css; charset=utf-8", STYLE_CSS);
     else if (path === "/tags.js") js(TAGS_JS);
     else if (path === "/favicon.ico") respond(res, 204, "image/x-icon", "");

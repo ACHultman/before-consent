@@ -13,4 +13,4 @@ First release.
 - Self-contained HTML report with no scripts and a strict CSP. JSON report.
 - Budget file, exit codes, and a GitHub Action.
 - MCP server over stdio with five tools. Scores 100 on mcp-pedant v0.3.0.
-- Refuses non-http(s) URLs and private addresses by default, for the page and for every request it makes.
+- Refuses non-http(s) URLs and private addresses by default, for the page and for every connection the browser makes. The browser reaches the network through a proxy inside the tool that resolves, checks and pins each address, so redirects, workers, WebSockets and DNS rebinding are covered.

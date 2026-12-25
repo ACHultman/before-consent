@@ -1,8 +1,9 @@
 import type { BrowserContext, ElementHandle, Frame, Page } from "playwright";
 
-import { judge, readConsentState } from "./consent-state.js";
+import { judge, readConsentState, signature } from "./consent-state.js";
 import { CONSENT_CONTEXT, lexiconFor, type Intent } from "./lexicon.js";
 import type { CmpId, ConsentOutcome } from "./types.js";
+import { within } from "./within.js";
 
 /**
  * Finding and operating a consent banner.
@@ -203,14 +204,30 @@ function pick(args: { css: string; labels: string[] | null; needContext: boolean
     return false;
   };
   const harmless = (el: Element): boolean => {
-    // A link is only a button if it goes nowhere.
-    if (el.tagName === "A") {
-      const href = el.getAttribute("href") ?? "";
+    // A link is only a button if it goes nowhere. That holds for a link the control sits inside, too.
+    const link = el.closest("a[href], area[href]");
+    if (link) {
+      const href = (link.getAttribute("href") ?? "").trim();
       if (!(href === "" || href.startsWith("#") || href.toLowerCase().startsWith("javascript:"))) return false;
     }
-    // A submit control inside a form with fields is a form, not a banner.
-    const form = el.closest("form");
-    if (form?.querySelector("input[type=text], input[type=email], input[type=password], input[type=search], textarea")) return false;
+    // Clicking a submit control submits its form. The only form this tool will submit is one that
+    // goes nowhere (no action, not a POST) and has nothing in it but checkboxes, radios and buttons,
+    // which is how some notices build their panel of toggles.
+    const owner = (el as HTMLButtonElement).form ?? el.closest("form");
+    if (owner) {
+      const type = (el.getAttribute("type") ?? "").toLowerCase();
+      const submits =
+        (el.tagName === "BUTTON" && type !== "button" && type !== "reset") || (el.tagName === "INPUT" && (type === "submit" || type === "image"));
+      if (submits) {
+        if ((owner.getAttribute("action") ?? "").trim() !== "" || owner.method.toLowerCase() === "post") return false;
+        const passive = new Set(["checkbox", "radio", "hidden", "button", "submit", "reset", "image"]);
+        for (const field of Array.from(owner.elements)) {
+          if (field.tagName === "BUTTON" || field.tagName === "FIELDSET" || field.tagName === "OUTPUT" || field.tagName === "OBJECT") continue;
+          if (field.tagName === "INPUT" && passive.has((field.getAttribute("type") ?? "text").toLowerCase())) continue;
+          return false;
+        }
+      }
+    }
     return true;
   };
 
@@ -241,12 +258,18 @@ function pick(args: { css: string; labels: string[] | null; needContext: boolean
 
 async function findIn(frame: Frame, target: Target, needContext: boolean): Promise<Found | null> {
   try {
-    const handle = await frame.evaluateHandle(pick, {
-      css: target.css,
-      labels: target.intent ? lexiconFor(target.intent) : null,
-      needContext,
-      context: CONSENT_CONTEXT.source,
-    });
+    // A frame that never gets a script context would hold this forever.
+    const handle = await within(
+      frame.evaluateHandle(pick, {
+        css: target.css,
+        labels: target.intent ? lexiconFor(target.intent) : null,
+        needContext,
+        context: CONSENT_CONTEXT.source,
+      }),
+      4000,
+      null,
+    );
+    if (!handle) return null;
     const element = handle.asElement();
     if (!element) {
       await handle.dispose();
@@ -281,7 +304,7 @@ async function waitFor(page: Page, step: Step, needContext: boolean, timeout: nu
 }
 
 async function describeLocation(found: Found, page: Page): Promise<string> {
-  const inShadow = await found.handle.evaluate((el) => el.getRootNode() instanceof ShadowRoot).catch(() => false);
+  const inShadow = await within(found.handle.evaluate((el) => el.getRootNode() instanceof ShadowRoot), 2000, false);
   const where = found.frame === page.mainFrame() ? "main document" : "iframe";
   return inShadow ? `${where}, inside a shadow root` : where;
 }
@@ -293,10 +316,14 @@ async function click(found: Found): Promise<boolean> {
   } catch {
     // Covered by another layer, or moving. A synthetic click is the same event to the page's handler.
     try {
-      await found.handle.evaluate((el) => {
-        (el as HTMLElement).click();
-      });
-      return true;
+      return await within(
+        found.handle.evaluate((el) => {
+          (el as HTMLElement).click();
+          return true;
+        }),
+        3000,
+        false,
+      );
     } catch {
       return false;
     }
@@ -307,8 +334,9 @@ async function click(found: Found): Promise<boolean> {
 async function gone(found: Found, timeout: number): Promise<boolean> {
   const deadline = Date.now() + timeout;
   for (;;) {
-    const visible = await found.handle
-      .evaluate((el) => {
+    // An element that cannot be asked is taken as still there: "gone" has to be seen, not assumed.
+    const visible = await within(
+      found.handle.evaluate((el) => {
         if (!el.isConnected) return false;
         const rect = el.getBoundingClientRect();
         if (rect.width < 2 || rect.height < 2) return false;
@@ -320,8 +348,10 @@ async function gone(found: Found, timeout: number): Promise<boolean> {
           node = node.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
         }
         return true;
-      })
-      .catch(() => false);
+      }).catch(() => false),
+      2000,
+      true,
+    );
     if (!visible) return true;
     if (Date.now() >= deadline) return false;
     await pause(200);
@@ -415,7 +445,7 @@ async function runHeuristic(page: Page, choice: Choice, firstTimeout: number): P
 /** Which platforms have left marks on the page. */
 export async function detectCmps(page: Page): Promise<CmpId[]> {
   const detected: CmpId[] = [];
-  const globals = await page
+  const globals = await within(page
     .mainFrame()
     .evaluate((names: string[]) => {
       const w = window as unknown as Record<string, unknown>;
@@ -427,15 +457,12 @@ export async function detectCmps(page: Page): Promise<CmpId[]> {
         }
       });
     }, [...ADAPTERS.flatMap((adapter) => adapter.globals), "__tcfapi"])
-    .catch(() => [] as string[]);
+    .catch(() => [] as string[]), 5000, [] as string[]);
   for (const adapter of ADAPTERS) {
     let present = adapter.globals.some((name) => globals.includes(name));
     if (!present) {
       for (const frame of page.frames()) {
-        const count = await frame
-          .locator(adapter.markers)
-          .count()
-          .catch(() => 0);
+        const count = await within(frame.locator(adapter.markers).count(), 2000, 0);
         if (count > 0) {
           present = true;
           break;
@@ -461,6 +488,9 @@ export interface ChoiceOptions {
 export async function makeChoice(page: Page, context: BrowserContext, choice: Choice, options: ChoiceOptions): Promise<ConsentOutcome> {
   const detected = await detectCmps(page);
   const outcome: ConsentOutcome = { status: "no-banner", cmp: null, detected, steps: [], location: null, evidence: [], tc: null };
+
+  // What the page says about consent before anything is clicked. Some platforms' defaults read exactly like a rejection.
+  const stateBefore = signature(await readConsentState(page, context));
 
   let attempt: Attempt | null = null;
   let waited = false;
@@ -507,27 +537,37 @@ export async function makeChoice(page: Page, context: BrowserContext, choice: Ch
 
   // Give the platform a moment to write its cookie and fire its callbacks, then read.
   await pause(600);
-  let verification = judge(choice, await readConsentState(page, context), outcome.cmp, options.keepRaw);
-  if (verification.judgement === "unknown") {
+  let stateAfter = await readConsentState(page, context);
+  let verification = judge(choice, stateAfter, outcome.cmp, options.keepRaw);
+  if (verification.judgement === "unknown" || signature(stateAfter) === stateBefore) {
     await pause(1200);
-    verification = judge(choice, await readConsentState(page, context), outcome.cmp, options.keepRaw);
+    stateAfter = await readConsentState(page, context);
+    verification = judge(choice, stateAfter, outcome.cmp, options.keepRaw);
   }
   outcome.evidence.push(...verification.evidence);
   outcome.tc = verification.tc;
+  const changed = signature(stateAfter) !== stateBefore;
 
-  if (verification.judgement === "match") {
+  // "Verified" needs all three: the flow finished and the notice closed, the state read back
+  // matches, and that state is not simply what was there before the click.
+  if (verification.judgement === "match" && attempt.dismissed && changed) {
     outcome.status = "verified";
-  } else if (verification.judgement === "mismatch") {
+  } else if (verification.judgement === "mismatch" && attempt.dismissed) {
     outcome.status = "contradicted";
+  } else if (verification.judgement !== "unknown") {
+    outcome.status = attempt.dismissed ? "unverified" : "failed";
+    if (!changed) outcome.evidence.push("The consent state read after the click is the same as before it, so it is not evidence that the click did anything.");
+    outcome.evidence.push(
+      attempt.dismissed
+        ? "The notice closed, but the choice is not confirmed."
+        : "The flow did not finish or the notice did not close, so nothing is taken as the result of a choice.",
+    );
   } else if (attempt.dismissed) {
     outcome.status = "unverified";
     outcome.evidence.push("The control was clicked and the notice closed. No consent state this tool can read was found, so the choice is not confirmed.");
   } else {
     outcome.status = "failed";
     outcome.evidence.push("A control was clicked but the notice did not close, and no consent state was recorded.");
-  }
-  if (!attempt.dismissed && outcome.status !== "failed") {
-    outcome.evidence.push("The clicked control was still visible afterwards.");
   }
   return outcome;
 }

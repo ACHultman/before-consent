@@ -4,12 +4,14 @@ import { readFileSync } from "node:fs";
 import { chromium, firefox, webkit, type Browser, type BrowserContext, type LaunchOptions, type Page, type Response } from "playwright";
 
 import { analyse } from "./analyse.js";
-import { Classifier, loadCnameTargets, loadTrackerList } from "./classify.js";
+import { Classifier, loadCnameTargets, loadTrackerList, registrableDomain } from "./classify.js";
 import { makeChoice } from "./consent.js";
-import { GuardError, assertAuditable, dnsLookup, type GuardOptions, type Lookup } from "./netguard.js";
+import { GuardProxy } from "./guardproxy.js";
+import { GuardError, assertAuditable, checkUrl, dnsLookup, type GuardOptions, type Lookup } from "./netguard.js";
 import { Recorder, type PhaseCapture } from "./recorder.js";
 import { redactUrl } from "./redact.js";
 import type { Blocked, BrowserName, ConsentOutcome, Environment, Phase, PhaseResult, Report, RunResult } from "./types.js";
+import { within } from "./within.js";
 
 export const TOOL_NAME = "before-consent";
 export const TOOL_VERSION = (
@@ -100,21 +102,23 @@ async function detectBlock(page: Page, response: Response | null): Promise<Block
     return { reason: `The server answered the page request with HTTP ${status}, so there was no page to audit.`, status };
   }
   for (const [selector, name] of CHALLENGE_MARKERS) {
-    const count = await page.locator(selector).count().catch(() => 0);
+    const count = await within(page.locator(selector).count(), 3000, 0);
     if (count > 0) return { reason: `The page that loaded shows ${name}, not the site.`, status };
   }
-  const title = await page.title().catch(() => "");
+  const title = await within(page.title(), 3000, "");
   if (CHALLENGE_TITLE.test(title)) {
     // A captcha widget on an otherwise ordinary page is not a block. A page with almost nothing but one is.
-    const length = await page.evaluate(() => document.body.innerText.length).catch(() => 10_000);
+    const length = await within(page.evaluate(() => document.body.innerText.length), 3000, 10_000);
     if (length < 1500) return { reason: "The page that loaded has the title and size of a bot-check or access-denied page, not the site.", status };
   }
-  const captchaOnly = await page
-    .evaluate(() => {
+  const captchaOnly = await within(
+    page.evaluate(() => {
       const widget = document.querySelector(".g-recaptcha, .h-captcha, .cf-turnstile, iframe[src*='hcaptcha.com'], iframe[src*='recaptcha']");
       return widget !== null && document.body.innerText.length < 600;
-    })
-    .catch(() => false);
+    }),
+    3000,
+    false,
+  );
   if (captchaOnly) return { reason: "The page that loaded is a CAPTCHA and little else.", status };
   return null;
 }
@@ -122,7 +126,7 @@ async function detectBlock(page: Page, response: Response | null): Promise<Block
 /** Turn a navigation failure into a fixed phrase. Playwright's message contains the URL, which is not repeated. */
 function navigationFailure(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  const code = /(net::ERR_[A-Z_]+|NS_ERROR_[A-Z_]+)/.exec(message)?.[1];
+  const code = /(net::ERR_[A-Z0-9_]+|NS_ERROR_[A-Z0-9_]+)/.exec(message)?.[1];
   if (code) return `The page did not load (${code}).`;
   if (/timeout/i.test(message)) return "The page did not finish loading before the timeout.";
   return "The page did not load.";
@@ -164,13 +168,32 @@ interface Settings extends Required<Omit<AuditOptions, "userAgentSuffix" | "loca
   timezone: string;
 }
 
+/** The address rules, plus the proxy that enforces them on every connection when private addresses are off limits. */
+interface Guard extends GuardOptions {
+  proxy: GuardProxy | null;
+}
+
+const REBOUND = "A response reached the browser from a private address without going through this tool's address check. The network was cut, the run was stopped, and what this phase saw was thrown away.";
+
+/** If a response came from a private address, the phase keeps nothing. Returns true when that happened. */
+function tainted(session: Session, result: PhaseResult): boolean {
+  if (!session.recorder.rebound) return false;
+  result.blocked = { reason: REBOUND, status: null };
+  result.ran = false;
+  result.requests = [];
+  result.cookies = [];
+  result.storage = [];
+  result.fingerprinting = [];
+  return true;
+}
+
 interface Session {
   context: BrowserContext;
   page: Page;
   recorder: Recorder;
 }
 
-async function open(browser: Browser, settings: Settings, classifier: Classifier, guard: GuardOptions, prefix: string): Promise<Session> {
+async function open(browser: Browser, settings: Settings, classifier: Classifier, guard: Guard, prefix: string): Promise<Session> {
   const context = await browser.newContext({
     userAgent: settings.userAgent,
     locale: settings.locale,
@@ -183,7 +206,12 @@ async function open(browser: Browser, settings: Settings, classifier: Classifier
     acceptDownloads: false,
   });
   context.setDefaultTimeout(10_000);
-  const recorder = new Recorder(context, prefix, classifier, guard, settings.raw, settings.browser === "chromium");
+  const recorder = new Recorder(context, prefix, classifier, guard, settings.raw, settings.browser === "chromium", guard.proxy?.address ?? null);
+  if (guard.proxy) {
+    guard.proxy.sink = (refusedUrl, reason) => {
+      recorder.refuse(refusedUrl, reason);
+    };
+  }
   await recorder.attach();
   const page = await context.newPage();
   await recorder.watch(page);
@@ -196,30 +224,36 @@ async function open(browser: Browser, settings: Settings, classifier: Classifier
 
 /** Load the page and watch it for the settle time. Returns what stopped it, if anything did. */
 async function load(session: Session, url: URL, settings: Settings, result: PhaseResult): Promise<boolean> {
-  await pace(url.host, settings.hostDelayMs);
+  await pace(registrableDomain(url.hostname) || url.hostname, settings.hostDelayMs);
   let response: Response | null;
   try {
-    response = await session.page.goto(url.href, { waitUntil: "domcontentloaded", timeout: settings.navigationTimeoutMs });
+    response = await session.page.goto(url.href, { waitUntil: "commit", timeout: settings.navigationTimeoutMs });
   } catch (error) {
     result.blocked = { reason: navigationFailure(error), status: null };
     return false;
   }
+  // The server answered. A page whose parsing then stalls on one stuck script is slow, not blocked:
+  // a visitor would be looking at it. Wait for the document, and carry on with a note if it never finishes.
+  const parsed = await session.page
+    .waitForLoadState("domcontentloaded", { timeout: settings.navigationTimeoutMs })
+    .then(() => true)
+    .catch(() => false);
+  if (!parsed) {
+    result.notes.push(
+      `The document had not finished parsing after ${Math.round(settings.navigationTimeoutMs / 1000)} seconds. What is reported is what had happened by then, and a notice further down the page may have been missed.`,
+    );
+  }
   // "load" can take forever on a page with a stuck ad slot. Wait for it, but not past the settle time.
-  await session.page.waitForLoadState("load", { timeout: Math.max(settings.settleMs, 5000) }).catch(() => undefined);
+  if (parsed) await session.page.waitForLoadState("load", { timeout: Math.max(settings.settleMs, 5000) }).catch(() => undefined);
   await pause(settings.settleMs);
   result.mainStatus = response?.status() ?? null;
   result.finalUrl = redactUrl(session.page.url(), settings.raw).url;
   result.blocked = await detectBlock(session.page, response);
-  if (session.recorder.rebound) {
-    result.blocked = {
-      reason: "A response came from a private address although the hostname had resolved to a public one. The run was stopped and what it saw was thrown away.",
-      status: null,
-    };
-  }
+  if (session.recorder.rebound) result.blocked = { reason: REBOUND, status: null };
   return result.blocked === null;
 }
 
-async function runOnce(browser: Browser, url: URL, settings: Settings, classifier: Classifier, guard: GuardOptions, index: number, progress: (message: string) => void): Promise<RunResult> {
+async function runOnce(browser: Browser, url: URL, settings: Settings, classifier: Classifier, guard: Guard, index: number, progress: (message: string) => void): Promise<RunResult> {
   const run: RunResult = {
     index,
     startedAt: new Date().toISOString(),
@@ -248,6 +282,11 @@ async function runOnce(browser: Browser, url: URL, settings: Settings, classifie
       return run;
     }
     fill(before, await a.recorder.capture("before"));
+    if (tainted(a, before)) {
+      reject.consent = skipped("The run was stopped, so nothing was clicked.");
+      accept.consent = skipped("The run was stopped, so nothing was clicked.");
+      return run;
+    }
     if (a.recorder.wasTruncated) before.notes.push("The page made more requests than this tool records in one profile. The list is cut off.");
 
     progress(`run ${index}: looking for a consent notice and a way to reject`);
@@ -262,12 +301,20 @@ async function runOnce(browser: Browser, url: URL, settings: Settings, classifie
         const ok = await load(a, url, settings, reloadResult);
         reject.finalUrl = reloadResult.finalUrl;
         reject.mainStatus = reloadResult.mainStatus;
-        if (!ok) reject.notes.push(`The reload after rejecting did not complete. ${reloadResult.blocked?.reason ?? ""}`.trim());
-        else reject.notes.push("This phase covers the click, the wait after it, and one reload of the page.");
+        if (!ok) {
+          // Blocked means stop, here as on the first load. What the click did is kept; the phase is marked incomplete.
+          reject.blocked = reloadResult.blocked;
+          reject.notes.push("The reload after rejecting was blocked or did not complete, so this phase is incomplete: it covers the click and the wait after it only. The run stopped there.");
+        } else reject.notes.push("This phase covers the click, the wait after it, and one reload of the page.");
       } else {
         reject.notes.push("This phase covers the click and the wait after it. The page was not reloaded.");
       }
+      const blockedReload = reject.blocked;
       fill(reject, await a.recorder.capture("reject"));
+      if (tainted(a, reject) || blockedReload) {
+        accept.consent = skipped("The run was stopped in the reject phase, so the page was not loaded again.");
+        return run;
+      }
     } else {
       // Nothing was clicked, so there is no "after reject" to report.
       await a.recorder.capture("reject");
@@ -297,11 +344,14 @@ async function runOnce(browser: Browser, url: URL, settings: Settings, classifie
       accept.consent = skipped("The page did not load in the second profile, so nothing was clicked.");
       return run;
     }
+    // What this profile stored before the click belongs to the stretch that is not listed.
+    await b.recorder.baseline();
     b.recorder.start("accept");
     accept.consent = await makeChoice(b.page, b.context, "accept", choiceOptions);
     if (["verified", "contradicted", "unverified", "failed"].includes(accept.consent.status)) {
       await pause(settings.settleMs);
       fill(accept, await b.recorder.capture("accept"));
+      if (tainted(b, accept)) return run;
       accept.notes.push(
         `This phase covers the click and the wait after it, in a second clean profile. The ${b.recorder.discarded} requests that profile made before the click are not listed; the before phase is the first profile's.`,
       );
@@ -332,14 +382,23 @@ export const LIMITS: string[] = [
 export async function audit(options: AuditOptions): Promise<Report> {
   const allowPrivate = options.allowPrivate ?? false;
   const lookup = options.lookup ?? dnsLookup(options.dnsServers);
-  const guard: GuardOptions = { allowPrivate, lookup };
+  const guard: Guard = { allowPrivate, lookup, proxy: null };
   const url = await assertAuditable(options.url, guard);
+  if (options.timezone !== undefined) {
+    try {
+      new Intl.DateTimeFormat("en", { timeZone: options.timezone });
+    } catch {
+      throw new GuardError("That is not a timezone this machine knows. Use an IANA name such as Europe/Paris.");
+    }
+  }
 
   const runs = Math.min(MAX_RUNS, Math.max(1, Math.floor(options.runs ?? DEFAULTS.runs)));
   const settleMs = Math.min(60_000, Math.max(200, Math.floor(options.settleMs ?? DEFAULTS.settleMs)));
   // The floor on the delay is lifted only for sites on the caller's own network.
   const requestedDelay = Math.max(0, Math.floor(options.hostDelayMs ?? DEFAULTS.hostDelayMs));
-  const hostDelayMs = allowPrivate ? requestedDelay : Math.max(MIN_PUBLIC_DELAY_MS, requestedDelay);
+  // "Own network" is decided by where the page is, not by the flag: --allow-private does not make a public site fair game.
+  const targetIsPublic = allowPrivate ? (await checkUrl(url.href, { allowPrivate: false, lookup })).allowed : true;
+  const hostDelayMs = targetIsPublic ? Math.max(MIN_PUBLIC_DELAY_MS, requestedDelay) : requestedDelay;
   const browserName = options.browser ?? DEFAULTS.browser;
   const progress = options.onProgress ?? (() => undefined);
 
@@ -347,10 +406,35 @@ export async function audit(options: AuditOptions): Promise<Report> {
   const cnameTargets = loadCnameTargets();
   const classifier = new Classifier(url.hostname, trackers, cnameTargets, lookup);
 
+  // Unless private addresses are allowed, the browser reaches the network only through a proxy in this
+  // process that checks and pins the address of every connection: redirects, workers and sockets included.
+  let launch: LaunchOptions = { ...options.launch };
+  if (!allowPrivate) {
+    guard.proxy = new GuardProxy({ guard, upstream: options.launch?.proxy?.server });
+    await guard.proxy.start();
+    launch = {
+      ...launch,
+      // "<-loopback>" makes Chromium send even loopback requests to the proxy, where they are refused.
+      proxy: { server: guard.proxy.url, bypass: "<-loopback>" },
+      // WebRTC can send UDP that no HTTP proxy sees. Keep it to what goes through the proxy, which is nothing.
+      ...(browserName === "chromium" ? { args: [...(launch.args ?? []), "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"] } : {}),
+      ...(browserName === "firefox"
+        ? {
+            firefoxUserPrefs: {
+              ...launch.firefoxUserPrefs,
+              "network.proxy.allow_hijacking_localhost": true,
+              "media.peerconnection.ice.proxy_only": true,
+              "media.peerconnection.ice.default_address_only": true,
+            },
+          }
+        : {}),
+    };
+  }
   let browser: Browser;
   try {
-    browser = await ENGINES[browserName].launch({ headless: options.headless ?? true, ...options.launch });
+    browser = await ENGINES[browserName].launch({ headless: options.headless ?? true, ...launch });
   } catch (error) {
+    await guard.proxy?.close();
     const message = error instanceof Error ? error.message : String(error);
     if (/Executable doesn't exist|playwright install/i.test(message)) {
       throw new AuditError(`The ${browserName} browser is not installed. Run: npx playwright install ${browserName}`);
@@ -391,8 +475,8 @@ export async function audit(options: AuditOptions): Promise<Report> {
     for (let index = 1; index <= runs; index++) {
       const run = await runOnce(browser, url, settings, classifier, guard, index, progress);
       results.push(run);
-      // Blocked means stop. Asking again is what the block was for.
-      if (run.phases.before.blocked) break;
+      // Blocked means stop, in whichever phase it happened. Asking again is what the block was for.
+      if (run.phases.before.blocked || run.phases.reject.blocked || run.phases.accept.blocked) break;
     }
 
     const environment: Environment = {
@@ -415,7 +499,7 @@ export async function audit(options: AuditOptions): Promise<Report> {
       ],
       vantage: options.launch?.proxy
         ? "Run through a proxy handed to the browser by this project's test hook. The requests did not come from this machine's own network."
-        : "Run from the user's own machine and network, with no proxy or VPN added by this tool. The network location is not recorded. Results depend on it.",
+        : "Run from the user's own machine and network. This tool adds no outside proxy or VPN; its own address check connects directly. The network location is not recorded. Results depend on it.",
     };
     return analyse({
       id: randomUUID(),
@@ -428,6 +512,7 @@ export async function audit(options: AuditOptions): Promise<Report> {
     });
   } finally {
     await browser.close().catch(() => undefined);
+    await guard.proxy?.close();
   }
 }
 

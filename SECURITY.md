@@ -22,18 +22,21 @@ What the code does (`src/netguard.ts`):
 - Literal addresses in private, loopback, link-local, CGNAT, multicast, documentation and reserved ranges are refused, for IPv4 and IPv6, including IPv4 embedded in IPv6 (mapped, NAT64, 6to4).
 - Names such as `localhost`, `*.local`, `*.internal`, and single-label names are refused.
 - Other names are resolved, and refused if any A or AAAA record is private. Any, not all, so a name with one public and one private record does not get through.
-- The same check runs on every request the page makes, including redirects, subresources, iframes and WebSockets, before the request leaves. Refused requests are listed in the report.
+- The same check runs on everything the page does, in two places. A request handler in the browser refuses requests it can see before they leave. That handler is not shown redirects, or sockets opened from workers, so it is not the enforcement. The enforcement is a forwarding proxy inside the tool (`src/guardproxy.ts`), on loopback, which is the browser's only route to the network. For every connection it resolves the name itself, requires every address to be public, and connects to the address it checked. Loopback is not exempted from the proxy. Refused requests are listed in the report.
+- WebRTC is kept from sending UDP around the proxy in Chromium and Firefox. I have not found a switch for that in Playwright's WebKit, so in WebKit a page could still send STUN packets to an address of its choosing. It cannot read anything back that way.
 - `--allow-private` turns this off for the command line. The MCP server has no way to turn it off.
 
 ### 2. DNS rebinding
 
-*A hostile name resolves to a public address when the tool checks it and to a private one when the browser connects.* The browser does its own resolution and Playwright offers no way to pin an address for it, so the check before the request cannot close this alone.
+*A hostile name resolves to a public address when the tool checks it and to a private one when the browser connects.*
 
-What the code does: it reads the address each response actually came from. If that is private, the run stops, the phase is reported as blocked, and everything recorded in it is dropped. Nothing read from a private address reaches a report.
+The browser does not resolve names in a normal run. The proxy does, once per name, and connects to the address it checked. A second answer from DNS is never asked for, so there is nothing to rebind.
 
-What is left: the request was already sent. A hostile page can make the tool send one blind GET, or a POST with a body the page chose, to an address on your network, and learn nothing from it directly. That is the same exposure as opening the page in your own browser, which has no such check. It is not nothing, particularly through the MCP server. If you run the MCP server somewhere with sensitive services on the local network, run it in a container or network namespace that cannot reach them.
+There is a second line behind that. The tool reads the address each response came from. If one came from a private address that is not the proxy, something went around it. The tool cuts the browser's network at once, stops the run, and drops everything the phase recorded. I have no test that triggers this for real, because I do not know a way around the proxy to test it with.
 
-A proxy hides the remote address from the browser. The only supported use of a proxy is the test hook, described below.
+The proxy listens on `127.0.0.1` on a random port for the length of the run. Another program on your machine could use it during that time. It would get what it could get anyway: connections to public addresses.
+
+A system or corporate proxy is not used. The tool's own proxy connects directly. If your network only reaches the internet through a proxy, the tool will not work there without `--allow-private`, which turns the proxy and these checks off.
 
 ### 3. The page attacks the browser
 
@@ -41,7 +44,7 @@ The page runs in Playwright's bundled browser with its sandbox on, in a temporar
 
 A browser exploit is out of scope for this code and in scope for you: keep Playwright's browsers updated (`npx playwright install`).
 
-The injected instrumentation talks to the tool through one binding with a random name. The page can find it and call it. So everything arriving on it is treated as hostile: API names are checked against a fixed list, strings are length-capped and stripped of control characters, and the number of events is capped. The worst a page can do is add false entries about itself to its own report.
+The injected instrumentation talks to the tool through one binding with a random name. The instrumentation takes hold of it before any page script runs and removes the global, so a page should not be able to find it. I do not rely on that. Everything arriving on it is treated as hostile: API names are checked against a fixed list, strings are length-capped and stripped of control characters, and the number of events is capped. A page that did reach it could add false entries about itself, or fill the cap so that later true ones are dropped. It can also name any script URL it likes in a stack trace with `//# sourceURL`. Attribution to a script is evidence about the page, supplied in part by the page.
 
 ### 4. The page attacks whoever reads the report
 
@@ -65,7 +68,7 @@ It is a browser automation tool, and those can be pointed at people. The limits 
 - three page loads per run, five runs at most, at least two seconds between loads on a public host
 - one URL per invocation, no link following
 - no login, no typing, no form submission, no clicking anything but a consent control
-- no evasion: the User-Agent says "Headless", `navigator.webdriver` is left alone, a challenge page ends the run
+- no evasion: the User-Agent is the browser's own (Chromium's says "Headless"), `navigator.webdriver` is left alone, a challenge page ends the run
 - one audit at a time in the MCP server
 
 ### 6. The report leaks something about you or about visitors
@@ -84,4 +87,4 @@ It installs from a git tag, and tags can be moved. Pin a commit SHA if that matt
 
 ## The test hook
 
-`BEFORE_CONSENT_TEST_PROXY` makes the command line send the browser through a proxy. The test suite uses it to reach fixture sites on localhost by hostname. It is honoured only together with `--allow-private`, so it cannot be used to slip a proxy under a run that is supposed to be checking addresses, and a report made with it says so in its environment section. The MCP server ignores it.
+`BEFORE_CONSENT_TEST_PROXY` makes the command line send the browser through a proxy of your choosing. The test suite uses it to reach fixture sites on localhost by hostname. It is honoured only together with `--allow-private`, so it cannot be used to slip a proxy under a run that is supposed to be checking addresses, and a report made with it says so in its environment section. The MCP server ignores it.

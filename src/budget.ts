@@ -125,7 +125,14 @@ export function checkBudget(report: Report, budget: Budget): BudgetResult {
       }
     }
     if (budget.afterReject) {
-      if (reject.ran) violations.push(...checkPhase(reject, run.index, budget.afterReject));
+      if (reject.ran) {
+        violations.push(...checkPhase(reject, run.index, budget.afterReject));
+        if (reject.blocked) {
+          // Limits met by a phase that was cut short are not limits met.
+          inconclusive = true;
+          notes.push(`Run ${run.index}: the reload after rejecting was blocked, so the afterReject limits were checked against an incomplete phase.`);
+        }
+      }
       else notes.push(`Run ${run.index}: the afterReject limits were not checked, because nothing was rejected (${status}).`);
     }
   }
